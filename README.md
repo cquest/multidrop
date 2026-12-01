@@ -35,6 +35,9 @@ multidrop/jpeg/_build.py    compiles the shim against the system libjpeg
 multidrop/jpeg/libjpeg.py   the only module that touches libjpeg
 multidrop/grid.py           placement arithmetic: pixel rectangles to block windows
 multidrop/assemble.py       tiles in, one codestream out: checks, canvas, paste, write
+multidrop/parallel.py       band-parallel assembly: one band per process, then join
+multidrop/splice.py         pure-Python join of band codestreams into one scan
+multidrop/meminfo.py        peak RSS of this process, from /proc
 multidrop/cli.py            the command line: `multidrop info`, `multidrop assemble`
 spike_a.py                  milestone A harness: cross-check, round trip, sizes, RSS
 bench_b.py                  milestone B harness: crop a corpus file, reassemble, verify
@@ -52,7 +55,7 @@ The shim is compiled against the system libjpeg (2.1.5 on this host, `JPEG_LIB_V
 ```sh
 uv venv .venv && uv pip install cffi numpy pytest ruff
 .venv/bin/python -m multidrop.jpeg._build      # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                  # 68 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q                  # 114 tests, corpus-dependent ones skip
 ```
 
 ## Command line
@@ -65,6 +68,7 @@ only logs.
 multidrop info v6m.jpg --grid 8x4          # structure, iMCU grid, cost of one canvas
 multidrop assemble out.jpg --dir tiles --grid 8x4 --backing file --window 8
 multidrop assemble out.jpg --manifest tiles.csv --optimize --report run.json
+multidrop assemble out.jpg --dir tiles --grid 8x4 --jobs 4 --backing file --window 8
 ```
 
 `assemble` takes its tiles either from a directory of same-sized tiles cut in row-major
@@ -84,3 +88,13 @@ not on the iMCU grid is named together with its two nearest aligned placements, 
 never moved.  `--json` and `--report FILE` give the machine-readable run report: canvas,
 iMCU, placements, overlapping pairs, byte counts, and for a file-backed run
 the mapped and released coefficient bytes plus the peak RSS of the process.
+
+`--jobs 2` or `--jobs 4` cuts the canvas into that many horizontal bands, assembles one per
+process, and joins their entropy payloads into a single scan: the band joins carry `RSTn`
+restart markers, so the output is one ordinary baseline codestream, not a container.  What
+must be identical is the coefficient array and the decoded frame, and it is; what is not is
+the entropy bytes near a seam, because a restart re-bases the DC predictor.  `--jobs` refuses
+`--optimize`: a scan is preceded by one Huffman table set, while `--optimize` would build one
+per band.  `--jobs 1`, the default, is the untouched single pass with byte-identical output.
+A multi-band run adds `jobs`, `restart_interval`, `mcus`, `markers` and a `bands` list
+(per-band rows, tile count, tiles cut on an edge, seconds, peak RSS) to the report.

@@ -496,10 +496,25 @@ class Canvas:
 
     # -- writing -------------------------------------------------------------
 
-    def write(self, template: CoefficientSource, *, optimize_coding: bool = False) -> bytes:
-        """Encode the canvas as one codestream, taking tables from ``template``."""
+    def write(
+        self,
+        template: CoefficientSource,
+        *,
+        optimize_coding: bool = False,
+        restart_interval: int = 0,
+    ) -> bytes:
+        """Encode the canvas as one codestream, taking tables from ``template``.
+
+        ``restart_interval`` is the DRI value in MCUs: the encoder then flushes
+        and writes ``RSTn`` every so many MCUs, which is what makes a band
+        boundary a legal restart point.  Zero means one scan with no reset.
+        """
         code = self._lib.md_canvas_write_begin(
-            self._ctx, template._ctx, 1 if optimize_coding else 0, 0
+            self._ctx,
+            template._ctx,
+            1 if optimize_coding else 0,
+            0,
+            restart_interval,
         )
         if code != 0:
             self._raise(f"cannot start the destination image (code {code})")

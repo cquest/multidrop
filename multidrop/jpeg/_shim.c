@@ -458,7 +458,7 @@ int md_canvas_comp(md_ctx *self, int ci, int *out)
  * jpeg_width have to be moved: the transcode path reads the second one.
  */
 int md_canvas_write_begin(md_ctx *self, md_ctx *tile, int optimize_coding,
-                          unsigned long long max_mem)
+                          unsigned long long max_mem, unsigned int restart_interval)
 {
   if (self->canvas == NULL || tile->coef_arrays == NULL)
     return -1;
@@ -494,6 +494,11 @@ int md_canvas_write_begin(md_ctx *self, md_ctx *tile, int optimize_coding,
   self->dst.jpeg_width = self->canvas_px_w;
   self->dst.jpeg_height = self->canvas_px_h;
   self->dst.optimize_coding = optimize_coding ? TRUE : FALSE;
+  /* A restart interval makes the encoder flush every N MCUs and write RSTn,
+   * which is what lets a band boundary become a legal reset point.  The count
+   * is in MCUs and the caller keeps it inside the 16-bit DRI field. */
+  self->dst.restart_interval = restart_interval;
+  self->dst.restart_in_rows = 0;
   return 0;
 }
 

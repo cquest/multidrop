@@ -23,6 +23,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from .grid import (
+    MAX_RESTART_INTERVAL,
     ComponentGeometry,
     PlacementError,
     Rect,
@@ -99,6 +100,7 @@ class Report:
     canvas: tuple[int, int]
     mcu: tuple[int, int]
     placements: list[Rect] = field(default_factory=list)
+    clipped: list[int] = field(default_factory=list)
     overlaps: list[tuple[int, int, Rect]] = field(default_factory=list)
     source_bytes: int = 0
     output_bytes: int = 0
@@ -215,13 +217,26 @@ def assemble(
     max_mem: int | None = DEFAULT_MAX_MEM,
     backing: str = DEFAULT_BACKING,
     memory_window: int | None = None,
+    restart_interval: int = 0,
+    clip_overhang: bool = False,
 ) -> tuple[bytes, Report]:
     """Return the assembled codestream and a report of what was placed.
 
     Tiles are painted in list order: a later tile wins where two overlap.
     A tile whose origin is not on the iMCU grid is refused, never moved.
     Nothing is written when a rule is refused.
+
+    ``restart_interval`` is the DRI value in MCUs: the scan then carries
+    ``RSTn`` markers every so many MCUs, which is what lets several canvas
+    bands be joined into one conform scan.  ``clip_overhang`` lets a tile cross
+    the canvas's top or bottom edge and truncates it there — a band boundary is
+    always a whole iMCU row, so no block is ever cut.
     """
+    if not 0 <= restart_interval <= MAX_RESTART_INTERVAL:
+        raise PlacementError(
+            f"restart_interval must be 0 (no reset) or 1..{MAX_RESTART_INTERVAL} "
+            f"MCUs, got {restart_interval}"
+        )
     if backing not in BACKINGS:
         raise PlacementError(f"backing must be one of {sorted(BACKINGS)}, got {backing!r}")
     if memory_window is not None and memory_window <= 0:
@@ -250,8 +265,15 @@ def assemble(
     width, height = _canvas_size(canvas, rects)
     report.canvas = (width, height)
     canvas_rect = Rect(0, 0, width, height)
-    for rect, spec in zip(rects, specs, strict=True):
-        fit_inside(rect, Rect(0, 0, spec.width, spec.height), canvas_rect)
+    for index, (rect, spec) in enumerate(zip(rects, specs, strict=True)):
+        fit_inside(rect, Rect(0, 0, spec.width, spec.height), canvas_rect, clip_overhang)
+        if rect.y < 0 or rect.bottom > height:
+            report.clipped.append(index)
+            LOGGER.info(
+                "tile %s crosses the canvas edge and is cut at row %d",
+                spec.name,
+                height,
+            )
 
     for index, (rect, spec) in enumerate(zip(rects, specs, strict=True)):
         for earlier in rects[:index]:
@@ -303,6 +325,7 @@ def assemble(
                         _geometry(surface.components[component]),
                         component,
                         mcu,
+                        clip_overhang,
                     )
                     for paste in plan:
                         surface.paste(
@@ -321,7 +344,11 @@ def assemble(
         with CoefficientSource(
             first_data, specs[0].name, max_mem=max_mem, backing=backing, window_bytes=memory_window
         ) as template:
-            out = surface.write(template, optimize_coding=optimize_coding)
+            out = surface.write(
+                template,
+                optimize_coding=optimize_coding,
+                restart_interval=restart_interval,
+            )
     finally:
         surface.close()
 

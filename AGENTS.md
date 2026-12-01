@@ -130,8 +130,14 @@ out, report = assemble(
     max_mem=None,  # per-object mem->max_memory_to_use
     backing="library",  # "library" | "file" | "memory"
     memory_window=None,  # resident rows to keep when backing is file-backed
+    restart_interval=0,  # MCUs per reset; 0 lets assemble() choose it for several jobs
+    clip_overhang=False,  # let a band cut a tile that straddles its edge
 )
 ```
+`assemble_parallel(tiles, jobs=2|4, ...)` is the band-parallel path: it cuts the canvas into
+`jobs` horizontal bands, assembles one per process, and joins their entropy payloads into one
+scan with restart markers; it returns a `ParallelReport` with `restart_interval`, `mcus`,
+`markers` and per-band `seconds`, `peak_rss_kib`, `crossed`.  ADR 005.
 `Report` carries `canvas`, `mcu`, `placements`, `overlaps`, `source_bytes`,
 `output_bytes`, and for a file-backed run `mapped_bytes`/`released_bytes` from the memory
 manager. Layers: `jpeg/headers.py` (pure Python) → `jpeg/libjpeg.py`
@@ -149,11 +155,12 @@ docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           002-memory-cap-versus-order-of-operations.md
                           003-placement-policies.md
                           004-file-backed-coefficient-memory.md
+                          005-band-parallel-assembly.md
 multidrop/
-  __init__.py  grid.py  assemble.py  cli.py
+  __init__.py  grid.py  assemble.py  parallel.py  splice.py  meminfo.py  cli.py
   jpeg/  headers.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
 tests/   conftest.py  jpegbuild.py  test_headers.py  test_libjpeg.py  test_assemble.py
-         test_cli.py
+         test_cli.py  test_parallel.py
 spike_a.py              milestone A harness: cross-check, round trip, sizes, RSS
 bench_b.py              milestone B harness: crop a corpus file, reassemble, verify
                         (takes --backing and --window)
@@ -177,7 +184,7 @@ reference/              libjpeg-turbo 2.1.5 sources, read for reference only, ne
   .venv/bin/python -u spike_a.py --optimize      # milestone A campaign
   .venv/bin/python bench_b.py <file> --grid 8x4  # milestone B campaign
   .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files
-  .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files
+  .venv/bin/python bench_cli.py --reuse --jobs 1 --jobs 2 --jobs 4  # band-parallel sweep
   ```
 * Keep the grid math pure-Python and separable so libjpeg can be faked in tests; keep
   the header walker independent of libjpeg too.
@@ -195,6 +202,26 @@ Budget was ≤ 1.5 s on `qoocam3u.jpg`; the reference recipe of 31 chained `jpeg
 -drop` passes takes 10.1 s there. Payload sizes land within 0.03 % of the source (the
 −7.95 % on `gopromax1.JPG` is metadata dropped by `-copy none`).
 
+Milestone F, the same 8x4 grids through `multidrop assemble --jobs`, same tiles
+(`--reuse`), `--backing file --window 8`, one process per band.  `wall` is the CLI
+assembly, `work` the sum of the band times, `peak` the highest worker RSS, `cuts` the
+tiles a band boundary split, `coeff` the coefficients differing from the source:
+
+| file | planes | wall 1 / 2 / 4 bands | speedup | peak 1 / 2 / 4 | interval, markers at 4 | work at 4 | cuts | coeff |
+|---|---|---|---|---|---|---|---|---|
+| `gopromax1.JPG` | 63 MiB | 0.66 / 0.62 / **0.49 s** | 1.35× | 83 / 45 / 45 MiB | 32400, 3 | 0.42 s | 0 | 0 |
+| `intax4.jpg` | 242 MiB | 1.91 / 1.59 / **1.23 s** | 1.55× | 112 / 106 / 101 MiB | 61952, 3 | 1.78 s | 0 | 0 |
+| `qoocam3u.jpg` | 275 MiB | **1.59** / 1.76 / 1.52 s | 1.05× | 139 / 152 / 155 MiB | 868, 433 | 2.29 s | 16 | 0 |
+| `v6m.jpg` | 483 MiB | 3.01 / 2.32 / **1.16 s** | 2.60× | 129 / 122 / 125 MiB | 1625, 812 | 2.26 s | 32 | 0 |
+
+Every row reproduced the source's decoded frame digest with zero differing samples outside
+the seam band.  The gain grows with the canvas: a quarter-canvas band stays inside its own
+window, which is why 483 MiB goes from 3.01 s to 1.16 s.  `work` always exceeds `wall`, so
+the workers really overlap; the speedup is not 4× because the splice, the process start and
+the page-cache warm-up stay serial.  Bands are not free: on `qoocam3u.jpg` the tile rows are
+109 iMCU rows while the bands are 109/109/108/108, so 16 tiles straddle a boundary and are
+decoded once per band — there 2 bands are *slower* than one pass.  ADR 005.
+
 ## Milestones
 | Milestone | Content | Gate |
 |---|---|---|
@@ -203,6 +230,7 @@ Budget was ≤ 1.5 s on `qoocam3u.jpg`; the reference recipe of 31 chained `jpeg
 | **C — done** | complete custom `jpeg_memory_mgr` (`jpeg/_memmgr.c`): coefficient virtual arrays are file-backed `mmap`s (`mkstemp` + `ftruncate` + `MAP_SHARED` + immediate `unlink`), released behind a sweep frontier with page-aligned `madvise(MADV_DONTNEED)`; `backing=`/`memory_window=` on `assemble()`; `Report.mapped_bytes`/`released_bytes` | met: 32-tile assembly of `v6m.jpg` peaks at 127 MiB against 483 MiB of canvas coefficients (library manager: 590 MiB), output byte-identical, 0 coefficient differences; halves 144 MiB vs 808 MiB |
 | **E1 — done** | CLI (`multidrop/cli.py`, argparse, the only module that prints): `info` and `assemble`; tiles from a `x,y,path` manifest (painter order, line-numbered errors, relative paths resolved against the manifest) or a `--dir` + `--grid` directory; every `assemble()` option mirrored (`--canvas`, `--backing`, `--window`, `--optimize`, `--replace`); `--json` and `--report FILE`; `[project.scripts]` entry | met: 11 CLI tests; the CLI's bytes equal the library API's on the same tiles; a refusal exits 1 naming the constraint and leaves no output file; `--replace` guards an existing output |
 | E | process preservation for progressive/arithmetic sources (scan script), packaging (vendored libjpeg-turbo), 200 MP+ benchmark | no regression in exactness; one 200 MP panorama assembled with a bounded peak, faster than chained `jpegtran -drop` |
+| **F — done** | band-parallel assembly: `split_bands()` on whole iMCU rows, one band per process (`ProcessPoolExecutor`), `restart_interval` through the shim, `splice.py` byte surgery (patch the `SOF0` height, keep one header, one `RSTn` per seam, one global marker counter), `assemble_parallel()`, `--jobs {1,2,4}` | met: 0 differing coefficients and an identical `djpeg` frame on every 2- and 4-band run; the joined stream is one conform baseline scan (one `SOF0` at full height, `DRI`, `total_MCUs // interval - 1` cycling markers) that `jpegtran -copy none` re-encodes to the single-pass bytes and GDAL opens; v6m 3.01 s → 1.16 s at 4 bands, gopromax1 peak 83 → 45 MiB; byte equality with the single pass is **not** the contract, because a restart re-bases the DC predictor (ADR 005) |
 
 ## Open questions, do not silently decide
 * Keep the entropy process of a progressive/arithmetic source, or always emit baseline

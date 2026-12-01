@@ -21,13 +21,16 @@ import json
 import logging
 import re
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble
-from .grid import blocks_for
+from .grid import BAND_COUNTS, blocks_for
 from .jpeg import headers
 from .jpeg.libjpeg import BACKINGS, LibjpegError
+from .meminfo import peak_rss_kib
+from .parallel import ParallelReport, assemble_parallel
 
 LOGGER = logging.getLogger("multidrop")
 
@@ -47,22 +50,6 @@ def _extent(text: str) -> tuple[int, int]:
     if width <= 0 or height <= 0:
         raise argparse.ArgumentTypeError(f"WIDTHxHEIGHT must be positive, got {text!r}")
     return width, height
-
-
-def peak_rss_kib() -> int:
-    """High-water mark of this process, from ``/proc/self/status``.
-
-    Linux only, which is where the memory measurements of this project were
-    made; it reports 0 elsewhere rather than failing a conversion.
-    """
-    try:
-        status = Path("/proc/self/status").read_text()
-    except OSError:  # pragma: no cover - non-Linux
-        return 0
-    for line in status.splitlines():
-        if line.startswith("VmHWM:"):
-            return int(line.split()[1])
-    return 0  # pragma: no cover - unexpected kernel
 
 
 def read_manifest(path: Path) -> list[Tile]:
@@ -205,6 +192,17 @@ def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
         help="collect Huffman tables from the data instead of the standard tables",
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        choices=BAND_COUNTS,
+        default=1,
+        help=(
+            "assemble the canvas in that many horizontal bands, one process each, and "
+            "join their entropy payloads into one scan with restart markers "
+            "(default: 1, one pass; needs --jobs 1 with --optimize)"
+        ),
+    )
+    parser.add_argument(
         "--replace",
         action="store_true",
         help="overwrite the output file if it exists",
@@ -219,6 +217,7 @@ def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
 
 def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) -> dict:
     return {
+        "jobs": 1,
         "tiles": len(tiles),
         "canvas": [report.canvas[0], report.canvas[1]],
         "mcu": [report.mcu[0], report.mcu[1]],
@@ -231,6 +230,41 @@ def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) ->
         "output_bytes": len(out),
         "mapped_bytes": report.mapped_bytes,
         "released_bytes": report.released_bytes,
+        "peak_rss_kib": peak_kib,
+    }
+
+
+def _parallel_payload(
+    tiles: Sequence[Tile], out: bytes, run: ParallelReport, peak_kib: int
+) -> dict:
+    return {
+        "jobs": run.jobs,
+        "tiles": len(tiles),
+        "pastes": sum(band.tiles for band in run.bands),
+        "canvas": [run.canvas[0], run.canvas[1]],
+        "mcu": [run.mcu[0], run.mcu[1]],
+        "restart_interval": run.restart_interval,
+        "mcus": run.mcus,
+        "markers": run.markers,
+        "bands": [
+            {
+                "index": band.index,
+                "rows": [band.y0, band.y0 + band.height],
+                "mcu_rows": band.mcu_rows,
+                "tiles": band.tiles,
+                "crossed": band.crossed,
+                "seconds": round(band.seconds, 3),
+                "peak_rss_kib": band.peak_kib,
+                "mapped_bytes": band.mapped_bytes,
+                "released_bytes": band.released_bytes,
+                "output_bytes": band.output_bytes,
+            }
+            for band in run.bands
+        ],
+        "source_bytes": run.source_bytes,
+        "output_bytes": len(out),
+        "mapped_bytes": sum(band.mapped_bytes for band in run.bands),
+        "released_bytes": sum(band.released_bytes for band in run.bands),
         "peak_rss_kib": peak_kib,
     }
 
@@ -273,23 +307,41 @@ def command_assemble(args: argparse.Namespace) -> int:
         raise CliError(f"{args.output} exists; pass --replace to overwrite it")
     if args.window is not None and args.window <= 0:
         raise CliError(f"--window must be positive, got {args.window}")
+    if args.jobs > 1 and args.optimize:
+        raise CliError(
+            "--optimize optimizes Huffman tables per band; a spliced scan has one "
+            "table set, so --optimize needs --jobs 1"
+        )
 
     tiles: list[Tile] = []
     if args.dir is not None:
         tiles.extend(grid_tiles(args.dir, args.grid))
     for manifest in args.manifest or []:
         tiles.extend(read_manifest(manifest))
+    window = (args.window << 20) if args.window else None
 
-    out, report = assemble(
-        tiles,
-        canvas=args.canvas,
-        optimize_coding=args.optimize,
-        backing=args.backing,
-        memory_window=(args.window << 20) if args.window else None,
-    )
+    started = time.perf_counter()
+    if args.jobs == 1:
+        out, report = assemble(
+            tiles,
+            canvas=args.canvas,
+            optimize_coding=args.optimize,
+            backing=args.backing,
+            memory_window=window,
+        )
+        payload = _report_payload(tiles, out, report, peak_rss_kib())
+    else:
+        out, run = assemble_parallel(
+            tiles,
+            jobs=args.jobs,
+            canvas=args.canvas,
+            backing=args.backing,
+            memory_window=window,
+        )
+        payload = _parallel_payload(tiles, out, run, peak_rss_kib())
+    payload["seconds"] = round(time.perf_counter() - started, 3)
     args.output.write_bytes(out)
 
-    payload = _report_payload(tiles, out, report, peak_rss_kib())
     if args.report is not None:
         args.report.write_text(json.dumps(payload, indent=2))
     if args.json:
@@ -305,7 +357,20 @@ def command_assemble(args: argparse.Namespace) -> int:
         f"(tiles {'+' if payload['output_bytes'] > payload['source_bytes'] else ''}"
         f"{100 * payload['output_bytes'] / payload['source_bytes'] - 100:.2f} %)"
     )
-    if payload["overlaps"]:
+    if payload["jobs"] > 1:
+        print(
+            f"  {payload['jobs']} bands joined by restart markers: interval "
+            f"{payload['restart_interval']} MCUs, {payload['markers']} marker(s), "
+            f"{payload['seconds']} s wall"
+        )
+        for band in payload["bands"]:
+            crossed = f", {band['crossed']} tile(s) clipped" if band["crossed"] else ""
+            print(
+                f"    band {band['index']}: rows {band['rows'][0]}-{band['rows'][1]}, "
+                f"{band['tiles']} tile(s), {band['seconds']:.2f} s, "
+                f"peak {band['peak_rss_kib'] / 1024:.0f} MiB{crossed}"
+            )
+    if payload.get("overlaps"):
         print(f"  {len(payload['overlaps'])} overlapping pair(s), later tile wins")
     if payload["mapped_bytes"]:
         print(

@@ -54,7 +54,7 @@ int md_canvas_open(md_ctx *self, unsigned int width, unsigned int height,
                    unsigned long long window_bytes);
 int md_canvas_comp(md_ctx *self, int ci, int *out);
 int md_canvas_write_begin(md_ctx *self, md_ctx *tile, int optimize_coding,
-                          unsigned long long max_mem);
+                          unsigned long long max_mem, unsigned int restart_interval);
 int md_canvas_paste(md_ctx *self, md_ctx *from, int ci,
                     unsigned int dst_row, unsigned int src_row,
                     unsigned int nrows, unsigned int dst_col,
