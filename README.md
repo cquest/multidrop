@@ -5,6 +5,8 @@ multi-crop — by stitching **DCT coefficients**, never pixels. No requantizatio
 second colour transform, no chroma resampling: the source coefficients are copied
 verbatim, so a full canvas of tiles decodes to exactly what the source decoded to.
 
+*This project has been mostly coded using OpenCode an Qwen3.8-flash-next*
+
 ## Current result
 
 Tiles are `jpegtran -crop` windows of a corpus panorama, reassembled onto one canvas in
@@ -24,6 +26,7 @@ input.
 
 ```
 pyproject.toml
+LICENCE.txt                 WTFPL v2, verbatim
 AGENTS.md                 maintainer/agent contract: invariants, mechanism, milestones
 multidrop/jpeg/headers.py   pure-Python marker walker: SOF/DQT/DHT/SOS/RSTn, opaque APP
 multidrop/jpeg/_shim.c      thin C shim over the classic libjpeg API (cffi, API mode)

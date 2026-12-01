@@ -144,6 +144,7 @@ Only `jpeg/libjpeg.py`, `_shim.c` and `_memmgr.c` may touch libjpeg.
 ## Repository layout
 ```
 pyproject.toml            AGENTS.md  README.md
+LICENCE.txt               WTFPL v2, verbatim
 docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           002-memory-cap-versus-order-of-operations.md
                           003-placement-policies.md
