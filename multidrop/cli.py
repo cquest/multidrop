@@ -1,0 +1,372 @@
+"""Command line front end: the only module in this package that prints.
+
+Two commands:
+
+* ``multidrop info INPUT.jpg`` reports what a codestream is: process, sampling,
+  iMCU grid, block grid, and what one canvas of its coefficients would cost.
+* ``multidrop assemble OUT.jpg`` places tiles onto one canvas and writes a
+  single codestream.
+
+Tile positions come from a manifest file, one ``x,y,path`` line per tile in
+painter order, or from ``--dir`` plus ``--grid`` for a regular grid of
+same-sized tiles.  A refusal exits 1 with the constraint that failed and leaves
+no output file: the library refuses before writing anything, the CLI only
+reports it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble
+from .grid import blocks_for
+from .jpeg import headers
+from .jpeg.libjpeg import BACKINGS, LibjpegError
+
+LOGGER = logging.getLogger("multidrop")
+
+GRID_RE = re.compile(r"^(\d+)\s*[xX]\s*(\d+)$")
+
+
+class CliError(Exception):
+    """A problem the user can act on: reported as one line, exit 1."""
+
+
+def _extent(text: str) -> tuple[int, int]:
+    """Parse ``8x4`` or ``13000x6500``."""
+    match = GRID_RE.match(text)
+    if match is None:
+        raise argparse.ArgumentTypeError(f"expected WIDTHxHEIGHT, got {text!r}")
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError(f"WIDTHxHEIGHT must be positive, got {text!r}")
+    return width, height
+
+
+def peak_rss_kib() -> int:
+    """High-water mark of this process, from ``/proc/self/status``.
+
+    Linux only, which is where the memory measurements of this project were
+    made; it reports 0 elsewhere rather than failing a conversion.
+    """
+    try:
+        status = Path("/proc/self/status").read_text()
+    except OSError:  # pragma: no cover - non-Linux
+        return 0
+    for line in status.splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1])
+    return 0  # pragma: no cover - unexpected kernel
+
+
+def read_manifest(path: Path) -> list[Tile]:
+    """Tiles from ``x,y,path`` lines, in file order: that is painter order.
+
+    Blank lines and ``#`` comments are ignored; a relative path is resolved
+    against the directory holding the manifest, so a manifest can move with the
+    tiles it names.
+    """
+    tiles: list[Tile] = []
+    for number, raw in enumerate(path.read_text().splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) != 3:
+            raise CliError(f"{path}:{number}: expected 'x,y,path', got {raw.strip()!r}")
+        try:
+            x, y = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise CliError(
+                f"{path}:{number}: x and y must be pixel offsets, got {parts[0]!r}, {parts[1]!r}"
+            ) from None
+        tile_path = Path(parts[2])
+        if not tile_path.is_absolute():
+            tile_path = path.parent / tile_path
+        if not tile_path.is_file():
+            raise CliError(f"{path}:{number}: no such tile: {tile_path}")
+        tiles.append(Tile(x, y, tile_path.read_bytes(), tile_path.name))
+    if not tiles:
+        raise CliError(f"{path}: no tile lines")
+    return tiles
+
+
+def grid_tiles(directory: Path, grid: tuple[int, int]) -> list[Tile]:
+    """Tiles of a regular grid, named in row-major order.
+
+    The stride comes from the first file's raster: a grid that was cut with
+    ``jpegtran -crop`` has same-sized tiles except at the right and bottom
+    edges, and those edges keep their own (smaller) raster.
+    """
+    names = sorted(p for p in directory.iterdir() if p.suffix.lower() in {".jpg", ".jpeg"})
+    if not names:
+        raise CliError(f"{directory}: no .jpg tiles to read")
+    columns, rows = grid
+    first = headers.parse(names[0].read_bytes())
+    tiles: list[Tile] = []
+    for index, name in enumerate(names):
+        row, column = divmod(index, columns)
+        if row >= rows:
+            raise CliError(f"{directory}: {len(names)} tiles do not fit a {columns}x{rows} grid")
+        tiles.append(
+            Tile(
+                column * first.width,
+                row * first.height,
+                name.read_bytes(),
+                name.name,
+            )
+        )
+    return tiles
+
+
+def describe_codestream(data: bytes, grid: tuple[int, int] | None) -> dict:
+    """Structure of one codestream, plus the cost of one canvas of it."""
+    image = headers.parse(data)
+    report = image.to_dict()
+    report["sampling"] = image.sampling_label()
+    mcu_w, mcu_h = image.mcu_size
+    report["mcu"] = [mcu_w, mcu_h]
+    max_h = max(component.h_sampling for component in image.components)
+    max_v = max(component.v_sampling for component in image.components)
+    blocks = sum(
+        blocks_for(image.width, component.h_sampling, max_h)
+        * blocks_for(image.height, component.v_sampling, max_v)
+        * 64
+        for component in image.components
+    )
+    report["coefficient_samples"] = blocks
+    report["coefficient_bytes"] = blocks * 2
+    if grid is not None:
+        tile_w = -(-image.width // grid[0])
+        tile_h = -(-image.height // grid[1])
+        report["grid"] = list(grid)
+        report["tile"] = [
+            -(-tile_w // mcu_w) * mcu_w,
+            -(-tile_h // mcu_h) * mcu_h,
+        ]
+    return report
+
+
+def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "output",
+        type=Path,
+        help="the single codestream to write",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        action="append",
+        help="file of 'x,y,path' tile lines, in painter order (repeatable)",
+    )
+    parser.add_argument(
+        "--dir",
+        type=Path,
+        help="directory of tiles for a regular grid, named in row-major order",
+    )
+    parser.add_argument(
+        "--grid",
+        type=_extent,
+        default=(8, 4),
+        metavar="WxH",
+        help="grid counts used with --dir (default: 8x4)",
+    )
+    parser.add_argument(
+        "--canvas",
+        type=_extent,
+        metavar="WxH",
+        help="output raster; by default the tiles' outer bounds",
+    )
+    parser.add_argument(
+        "--backing",
+        choices=tuple(BACKINGS),
+        default=DEFAULT_BACKING,
+        help=(
+            "where the coefficient arrays live: the library's own manager, a "
+            "file-backed mapping, or an anonymous mapping (default: "
+            f"{DEFAULT_BACKING})"
+        ),
+    )
+    parser.add_argument(
+        "--window",
+        type=int,
+        metavar="MiB",
+        help="resident coefficient window for a file backing",
+    )
+    parser.add_argument(
+        "--optimize",
+        action="store_true",
+        help="collect Huffman tables from the data instead of the standard tables",
+    )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="overwrite the output file if it exists",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        metavar="FILE",
+        help="write the run report as JSON to FILE",
+    )
+
+
+def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) -> dict:
+    return {
+        "tiles": len(tiles),
+        "canvas": [report.canvas[0], report.canvas[1]],
+        "mcu": [report.mcu[0], report.mcu[1]],
+        "placements": [[rect.x, rect.y, rect.w, rect.h] for rect in report.placements],
+        "overlaps": [
+            [first, second, rect.x, rect.y, rect.w, rect.h]
+            for first, second, rect in report.overlaps
+        ],
+        "source_bytes": report.source_bytes,
+        "output_bytes": len(out),
+        "mapped_bytes": report.mapped_bytes,
+        "released_bytes": report.released_bytes,
+        "peak_rss_kib": peak_kib,
+    }
+
+
+def command_info(args: argparse.Namespace) -> int:
+    data = args.input.read_bytes()
+    try:
+        report = describe_codestream(data, args.grid)
+    except headers.JpegStructureError as exc:
+        raise CliError(f"{args.input}: {exc}") from exc
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"{args.input}: {report['width']}x{report['height']}, {report['process']}")
+    print(
+        f"  components {len(report['components'])}, sampling {report['sampling']}, "
+        f"{report['precision']}-bit"
+    )
+    print(
+        f"  iMCU {report['mcu'][0]}x{report['mcu'][1]}, scans {report['scans']}, "
+        f"restart interval {report['restart_interval']}"
+    )
+    print(
+        f"  one canvas of coefficients: {report['coefficient_bytes'] / 1048576:.0f} MiB "
+        f"({report['coefficient_samples']} samples)"
+    )
+    if args.grid is not None:
+        print(
+            f"  grid {args.grid[0]}x{args.grid[1]} -> tiles {report['tile'][0]}x{report['tile'][1]}"
+        )
+    return 0
+
+
+def command_assemble(args: argparse.Namespace) -> int:
+    if args.manifest is None and args.dir is None:
+        raise CliError("give tiles with --manifest FILE or with --dir DIRECTORY")
+    if args.manifest is not None and args.dir is not None:
+        raise CliError("--manifest and --dir are alternatives, not both")
+    if args.output.exists() and not args.replace:
+        raise CliError(f"{args.output} exists; pass --replace to overwrite it")
+    if args.window is not None and args.window <= 0:
+        raise CliError(f"--window must be positive, got {args.window}")
+
+    tiles: list[Tile] = []
+    if args.dir is not None:
+        tiles.extend(grid_tiles(args.dir, args.grid))
+    for manifest in args.manifest or []:
+        tiles.extend(read_manifest(manifest))
+
+    out, report = assemble(
+        tiles,
+        canvas=args.canvas,
+        optimize_coding=args.optimize,
+        backing=args.backing,
+        memory_window=(args.window << 20) if args.window else None,
+    )
+    args.output.write_bytes(out)
+
+    payload = _report_payload(tiles, out, report, peak_rss_kib())
+    if args.report is not None:
+        args.report.write_text(json.dumps(payload, indent=2))
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"{args.output}: {payload['canvas'][0]}x{payload['canvas'][1]} from "
+        f"{payload['tiles']} tiles, iMCU {payload['mcu'][0]}x{payload['mcu'][1]}"
+    )
+    print(
+        f"  bytes {payload['source_bytes']} -> {payload['output_bytes']} "
+        f"(tiles {'+' if payload['output_bytes'] > payload['source_bytes'] else ''}"
+        f"{100 * payload['output_bytes'] / payload['source_bytes'] - 100:.2f} %)"
+    )
+    if payload["overlaps"]:
+        print(f"  {len(payload['overlaps'])} overlapping pair(s), later tile wins")
+    if payload["mapped_bytes"]:
+        print(
+            f"  backing {args.backing}: mapped {payload['mapped_bytes'] / 1048576:.0f} "
+            f"MiB, released {payload['released_bytes'] / 1048576:.0f} MiB"
+        )
+    if payload["peak_rss_kib"]:
+        print(f"  peak RSS {payload['peak_rss_kib'] / 1024:.0f} MiB")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="multidrop",
+        description=(
+            "reassemble one JPEG codestream from many, by copying DCT "
+            "coefficients: no requantization, no pixel decode"
+        ),
+    )
+    parser.add_argument("-v", "--verbose", action="count", default=0, help="log warnings and info")
+    subcommands = parser.add_subparsers(dest="command", required=True)
+
+    info = subcommands.add_parser("info", help="report the structure of a codestream")
+    info.add_argument("input", type=Path)
+    info.add_argument(
+        "--grid",
+        type=_extent,
+        metavar="WxH",
+        help="also report the tile size this image would split into",
+    )
+    info.add_argument("--json", action="store_true", help="machine-readable output")
+    info.set_defaults(func=command_info)
+
+    assemble_parser = subcommands.add_parser(
+        "assemble", help="place tiles on one canvas and write one codestream"
+    )
+    _add_assemble_options(assemble_parser)
+    assemble_parser.add_argument("--json", action="store_true", help="report as JSON")
+    assemble_parser.set_defaults(func=command_assemble)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    level = logging.WARNING
+    if args.verbose == 1:
+        level = logging.INFO
+    elif args.verbose > 1:
+        level = logging.DEBUG
+    logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
+
+    try:
+        return args.func(args)
+    except (CliError, PlacementError, LibjpegError, headers.JpegStructureError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

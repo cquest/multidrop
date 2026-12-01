@@ -1,0 +1,232 @@
+# AGENTS.md — multidrop
+
+## Mission
+Rebuild **one JPEG codestream** out of many JPEG codestreams — the inverse of a
+multi-crop — by stitching **DCT coefficients**. No requantization, no second colour
+transform, no chroma resampling, no pixel decode in the copy path: the MCU blocks of
+the tiles are copied verbatim, so the assembled image decodes to exactly what the
+source decoded to.
+
+Target content: equirectangular panoramas cut into tiles (`jpegtran -crop` windows, or
+any other block-aligned producer) that must be glued back into one image.
+
+Standalone library
+
+## Non-negotiable invariants
+1. **Coefficient-exact output.** A tile that is a verbatim crop of a source,
+   reassembled, must give back the source's coefficients everywhere (0 differing
+   coefficients) and an identical `djpeg -bmp -nosmooth` digest.
+2. **No whole-image pixel decode in the copy path.** Bounded memory is a design goal;
+   see the memory model below for what is actually achieved today.
+3. **Refuse rather than approximate.** An input that cannot be expressed as a block
+   copy is rejected before a byte is written, with a message naming the constraint and
+   the nearest option that would work.
+4. **English only** for everything generated in the repository: code, docstrings,
+   comments, CLI help, error messages, logs, docs, commit messages.
+
+## The mechanism
+* **Header analysis first, in pure Python** (`jpeg/headers.py`): SOI, APPn (opaque),
+  DQT, SOF0/1/2, DHT, SOS, RSTn, EOI. Component count, sampling, precision, process,
+  restart interval, quant tables. Everything decidable without libjpeg is decided
+  there: geometry, compatibility, placement.
+* **Coefficient access** through `jpeg_read_coefficients()` /
+  `jpeg_write_coefficients()`, bound in `jpeg/_shim.c` (cffi API mode). Never the
+  TurboJPEG/TJAPI layer — it has no coefficient access. All cffi calls live in
+  `jpeg/libjpeg.py`.
+* **The canvas is its own object** sized from the **output raster**, never from a tile:
+  `jpeg_copy_critical_parameters()` copies sampling but **not** `width_in_blocks`;
+  `initial_setup()` derives the grid from `jpeg_width`/`jpeg_height` (transcode skips
+  `jpeg_calc_jpeg_dimensions`), so **both** pairs must be set. Sizing from a tile once
+  produced `request_virt_barray(blocksperrow = 0)` and a SIGFPE inside `jmemmgr`.
+  `md_canvas_write()` re-checks the encoder's derived grid against the canvas grid and
+  refuses the output on mismatch. ADR 001.
+* **Pasting walks one iMCU row group at a time, in increasing row order** — the
+  `transupp.c:do_drop()` pattern. A virtual array is a sliding window: jumping
+  backwards is what makes a hand-windowed destination array fail with
+  `Bogus virtual array access`. `access_virt_barray` always runs on the canvas object,
+  never on the encoder.
+* **Placement rules** (ADR 003): a tile may start **only** on a multiple of the iMCU
+  (`8*h_samp` x `8*v_samp`) — blocks must land on blocks. Positions are arbitrary
+  `(x, y, jpeg)` in painter order; holes are legal (canvas allocated zero-initialized,
+  holes decode to mid-grey); overlaps are legal, the later tile wins, and each overlap
+  is reported. Off-grid is **always refused**, naming both nearest aligned offsets:
+  there is no placement option and nothing moves a tile on the caller's behalf —
+  `snap` was implemented and removed, because relocating a tile silently changes what
+  the output shows. No policy re-encodes an off-grid band either: that would break
+  coefficient exactness in the covered region, so off-grid input is refused or fixed
+  by the caller.
+* **Compatibility is checked by value**: component count, precision, per-component
+  sampling, then quantization tables themselves (identical tables numbered differently
+  are accepted; different tables refused — copying across tables *is* requantization,
+  measured max |Δ| 9). Also verified: libjpeg's block grid is not smaller than what the
+  tile's own headers claim (`_check_block_grid`), which catches truncated streams.
+
+## Input support matrix
+* Accepted: baseline sequential (SOF0), 8-bit, 1 or 3 components, gray/4:4:4/4:2:2/
+  4:2:0/irregular h2v2+h1v1, restart markers, **progressive and arithmetic sources**
+  (they come back baseline Huffman with identical coefficients — keeping the process
+  would mean setting `progressive_mode`/`arith_code` plus a scan script: an open
+  decision, not a default), dimensions that are not iMCU multiples, several quant
+  tables or one shared by all components.
+* Refused with a clear message, before libjpeg is touched: lossless (SOF3) and
+  differential frames, 12-bit precision, non-JPEG input, truncated streams.
+
+## Corpus and fixtures
+* Real panoramas: `/home/llm/projects/panocog/test-data` (four files, 5760x2880 to
+  13888x6944, `gopromax1.JPG` 4:2:2 + MPO + Exif thumbnail, `intax4.jpg` 4:2:0 with one
+  shared quant table, `qoocam3u.jpg` irregular h2v2+h1v1, `v6m.jpg` 4:4:4 and a real
+  partial MCU row). Integration tests skip with an explicit message when absent.
+* Synthetic streams: `tests/jpegbuild.py` builds codestreams from raw segments
+  (`frame(marker, width, height, precision, specs)`, `quant_table`, `huff_table`,
+  `scan_start`, `codestream`, `restart_entropy`) — that is how the lossless,
+  differential and 12-bit refusals are tested. `spike_a.py` also generates fixtures with
+  `cjpeg`/`jpegtran` into `/tmp/opencode/multidrop-fixtures`.
+* Builder traps already paid for: a marker is `0xFF` + code; the segment length field
+  counts itself; entropy data may legitimately contain RSTn, `0xFF00` fills and `0xFF`
+  padding.
+
+## Memory model (what is true, measured)
+* **What bounds memory is the order of operations**: `assemble()` opens one tile,
+  pastes it, closes it, then opens the next. Peak = canvas + one tile. Measured on the
+  worst corpus case, `v6m.jpg` in halves: 483 MiB canvas + 242 MiB tile → **808 MiB**
+  peak, versus **1007 MiB** when both tiles stay open.
+* **`mem->max_memory_to_use` does NOT bound memory on this library.** The distribution
+  build of libjpeg-turbo has no virtual-array backing store: `jmemnobs.c` answers
+  `jopen_backing_store()` with `ERREXIT("Backing store not supported")` (libtiff's
+  `TIFF_JPEG_MAX_MEMORY_TO_USE` gotcha is the same wall). A cap below the planes is an
+  error, not a paging trade: one 15 MB 1x1 codestream reads fine uncapped (507 MiB of
+  planes), an 8 MiB cap makes the same read fail. `max_mem` stays exposed and that
+  failure is a test.
+* The field is a **signed `long`** (libjpeg-turbo issue #735), so the shim takes an
+  `unsigned long long`, refuses values above `LONG_MAX` with its own error, then
+  narrows.
+* The canvas used to be one full image of coefficients, which capped the gain. Milestone C
+  replaced the library's manager with a complete one of our own, `jpeg/_memmgr.c`: the
+  coefficient virtual arrays are file-backed `mmap`s, released behind a sweep frontier
+  with page-aligned `madvise(MADV_DONTNEED)`. The bound is now the `backing=` and
+  `memory_window=` parameters of `assemble()`, with the manager's counters exposed as
+  `Report.mapped_bytes` and `Report.released_bytes`. Measured on the 32-tile grid of
+  `v6m.jpg`: 483 MiB of canvas coefficients, peak 590 MiB through the library manager,
+  127 MiB through ours with an 8 MiB window, byte-identical output. ADR 002 and ADR 004.
+
+## ABI facts this build assumes
+`JPEG_LIB_VERSION 80`, `sizeof(jpeg_decompress_struct) 656`,
+`sizeof(jpeg_component_info) 96`, `sizeof(JBLOCK) 128`, `sizeof(JCOEF) 2`,
+`sizeof(void *) 8`. `struct jpeg_memory_mgr` is public in `jpeglib.h`
+(`request_virt_barray` / `access_virt_barray` reachable, no `jpegint.h` needed);
+`struct jvirt_barray_control` is opaque and never sized.
+`tests/test_libjpeg.py::test_abi_probe_matches_the_2x_target` pins these numbers, so a
+future compiler-free ABI binding has to reproduce them.
+
+## Public API (as it stands)
+```python
+from multidrop import Tile, assemble, copy_codestream, Report, PlacementError, Rect
+
+out, report = assemble(
+    [Tile(x=0, y=0, data=left, name="left"), Tile(x=2880, y=0, data=right)],
+    canvas=None,  # else (width, height); default = bbox of placements
+    background="zero",
+    optimize_coding=False,
+    max_mem=None,  # per-object mem->max_memory_to_use
+    backing="library",  # "library" | "file" | "memory"
+    memory_window=None,  # resident rows to keep when backing is file-backed
+)
+```
+`Report` carries `canvas`, `mcu`, `placements`, `overlaps`, `source_bytes`,
+`output_bytes`, and for a file-backed run `mapped_bytes`/`released_bytes` from the memory
+manager. Layers: `jpeg/headers.py` (pure Python) → `jpeg/libjpeg.py`
+(`CoefficientSource`, `Canvas`, `LibjpegError`, `abi_probe`) → `grid.py` (pure-Python
+rect→block math: `blocks_for`, `plan_paste`, `nearest_aligned`,
+`fit_inside`, `unaligned_message`) → `assemble.py` (spec pass, compatibility,
+placement, paste, write) → `cli.py` (argparse front end, the only place that prints).
+Only `jpeg/libjpeg.py`, `_shim.c` and `_memmgr.c` may touch libjpeg.
+
+## Repository layout
+```
+pyproject.toml            AGENTS.md  README.md
+docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
+                          002-memory-cap-versus-order-of-operations.md
+                          003-placement-policies.md
+                          004-file-backed-coefficient-memory.md
+multidrop/
+  __init__.py  grid.py  assemble.py  cli.py
+  jpeg/  headers.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
+tests/   conftest.py  jpegbuild.py  test_headers.py  test_libjpeg.py  test_assemble.py
+         test_cli.py
+spike_a.py              milestone A harness: cross-check, round trip, sizes, RSS
+bench_b.py              milestone B harness: crop a corpus file, reassemble, verify
+                        (takes --backing and --window)
+bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop grid,
+                        `multidrop assemble` in a child process, then verification
+reference/              libjpeg-turbo 2.1.5 sources, read for reference only, never built
+```
+
+## Tooling and style
+* Python >= 3.11, flat package `multidrop/`, `uv`, single `pyproject.toml`.
+* Runtime deps: `cffi`, `numpy`. Dev: `pytest`, `ruff`. Host toolchain used as an oracle:
+  `jpegtran`, `djpeg`, `cjpeg`.
+* Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
+* Rebuild the shim after editing `_shim.c`: delete `multidrop/jpeg/_jpegshim.c` and
+  `_jpegshim*.so`, then `.venv/bin/python -m multidrop.jpeg._build`. A silent build
+  failure shows up as an undefined symbol at import time, so check the build output.
+* Commands:
+  ```sh
+  .venv/bin/python -m multidrop.jpeg._build
+  .venv/bin/python -m pytest -q
+  .venv/bin/python -u spike_a.py --optimize      # milestone A campaign
+  .venv/bin/python bench_b.py <file> --grid 8x4  # milestone B campaign
+  .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files
+  .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files
+  ```
+* Keep the grid math pure-Python and separable so libjpeg can be faked in tests; keep
+  the header walker independent of libjpeg too.
+
+## Measured results so far
+Milestone B, 32 tiles (8x4) per file, one process per file:
+
+| file | tile | crop (jpegtran) | assemble | peak RSS | coefdiff | bytes |
+|---|---|---|---|---|---|---|
+| `gopromax1.JPG` | 720x720 | 3.00 s | **0.22 s** | 109 MiB | 0 | 3339401 → 3073901 |
+| `qoocam3u.jpg` | 1744x1744 | 15.6 s | **0.93 s** | 414 MiB | 0 | 19962157 → 19957637 |
+| `v6m.jpg` | 1632x1632 | 19.2 s | **1.37 s** | 605 MiB | 0 | 15099035 → 15094946 |
+
+Budget was ≤ 1.5 s on `qoocam3u.jpg`; the reference recipe of 31 chained `jpegtran
+-drop` passes takes 10.1 s there. Payload sizes land within 0.03 % of the source (the
+−7.95 % on `gopromax1.JPG` is metadata dropped by `-copy none`).
+
+## Milestones
+| Milestone | Content | Gate |
+|---|---|---|
+| **A — done** | pure-Python header walker; cffi API-mode shim; `jpeg_read_coefficients` → canvas → `jpeg_write_coefficients`; ABI probe | 10 codestreams (4 corpus + gray, restart, 4:2:0, 4:4:4, progressive, arithmetic): 0 coefficient differences, `djpeg` digest equal, tables reproduced |
+| **B — done** | canvas object sized from the output raster; `md_canvas_paste` row-group windows; `grid.py` placement math; `assemble()` for N tiles with staged open/paste/close; refusal of lossless/differential/12-bit | two halves rebuild the source exactly; 32-tile 8x4 grid, 0 differing coefficients, inside the time budget; off-grid refused naming both candidates; peak = canvas + one tile (808 vs 1007 MiB) |
+| **C — done** | complete custom `jpeg_memory_mgr` (`jpeg/_memmgr.c`): coefficient virtual arrays are file-backed `mmap`s (`mkstemp` + `ftruncate` + `MAP_SHARED` + immediate `unlink`), released behind a sweep frontier with page-aligned `madvise(MADV_DONTNEED)`; `backing=`/`memory_window=` on `assemble()`; `Report.mapped_bytes`/`released_bytes` | met: 32-tile assembly of `v6m.jpg` peaks at 127 MiB against 483 MiB of canvas coefficients (library manager: 590 MiB), output byte-identical, 0 coefficient differences; halves 144 MiB vs 808 MiB |
+| **E1 — done** | CLI (`multidrop/cli.py`, argparse, the only module that prints): `info` and `assemble`; tiles from a `x,y,path` manifest (painter order, line-numbered errors, relative paths resolved against the manifest) or a `--dir` + `--grid` directory; every `assemble()` option mirrored (`--canvas`, `--backing`, `--window`, `--optimize`, `--replace`); `--json` and `--report FILE`; `[project.scripts]` entry | met: 11 CLI tests; the CLI's bytes equal the library API's on the same tiles; a refusal exits 1 naming the constraint and leaves no output file; `--replace` guards an existing output |
+| E | process preservation for progressive/arithmetic sources (scan script), packaging (vendored libjpeg-turbo), 200 MP+ benchmark | no regression in exactness; one 200 MP panorama assembled with a bounded peak, faster than chained `jpegtran -drop` |
+
+## Open questions, do not silently decide
+* Keep the entropy process of a progressive/arithmetic source, or always emit baseline
+  Huffman? Currently always baseline; coefficients identical, entropy rewritten.
+* `optimize_coding` on the assembled output: smaller streams, different Huffman tables
+  than the source. Default off.
+* When should `backing="file"` be the default instead of `"library"`? Measured on the
+  corpus: 3 to 4.7 times lower peak RSS from 242 MiB of canvas upwards, about 20 %
+  slower, and one scratch file per open object. The threshold is a decision, not a fact.
+
+## Definition of done for the current scope
+* `assemble()` proves coefficient equality everywhere for: components (1, 3) x
+  sampling (h1v1, h2v1+h1v1, h2v2+h1v1, h2v2+h1v2) x dimensions (iMCU multiple, ±1) x
+  restart markers (none, present), tiles produced by `jpegtran -crop` and by
+  `jpegbuild`.
+* Placement tests: aligned accepted; off-grid refused with both candidates named and
+  never moved; overlaps reported and resolved in painter
+  order **where the two tiles actually disagree**; uncovered canvas regions decode to
+  zero coefficients, never to leftover data.
+* Memory tests: the cap failure is asserted, and a clean-process peak proves the
+  canvas + one tile model.
+* Every refusal names the constraint and what to change; nothing is written on a
+  refusal.
+
+## Working agreements
+* No git operations from agents: commits, staging and history are handled by the
+  maintainer. Leave the working tree dirty and describe what changed instead.
+* `reference/` is read-only context, never imported or built.

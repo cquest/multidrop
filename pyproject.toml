@@ -1,0 +1,31 @@
+[project]
+name = "multidrop"
+version = "0.1.dev0"
+description = "Reassemble a JPEG from many JPEG tiles without a recompress cycle"
+requires-python = ">=3.11"
+dependencies = ["cffi>=1.16", "numpy>=1.24"]
+
+[project.scripts]
+multidrop = "multidrop.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["multidrop*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true

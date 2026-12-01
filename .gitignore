@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+
+# cffi build products: regenerate with "python -m multidrop.jpeg._build"
+multidrop/jpeg/_jpegshim.c
+multidrop/jpeg/_jpegshim.o
+multidrop/jpeg/_jpegshim*.so
