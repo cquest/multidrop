@@ -1,68 +1,94 @@
 # multidrop
 
-**Loessless rebuild a single JPEG codestream out of many JPEG codestreams** — the inverse of a
-multi-crop — by stitching **DCT coefficients**, never pixels. No requantization, no
-second colour transform, no chroma resampling: the source coefficients are copied
-verbatim, so a full canvas of tiles decodes to exactly what the source decoded to.
+**Lossless rebuild of one JPEG codestream from many JPEG codestreams** — the inverse of a
+multi-crop — by stitching **DCT coefficients**, never pixels: no requantization, no second
+colour transform, no chroma resampling.  The tiles' coefficients are copied verbatim, so the
+canvas decodes to exactly what the source decoded to.
 
 *This project has been mostly coded using OpenCode an Qwen3.8-flash-next*
 
-## Current result
+## Guarantees
 
-Tiles are `jpegtran -crop` windows of a corpus panorama, reassembled onto one canvas in
-a single pass. `coefdiff` counts coefficients that differ from the source.
+* **Exact**: 0 coefficients differing from the source, and a decoded frame identical to its
+  digest to digest.
+* **Bounded memory**: the canvas plus one tile, never one resident copy per tile.
+* **Conformant output**: one ordinary baseline sequential codestream — one `SOF0`, one scan —
+  decodable by `djpeg`, `jpegtran` and GDAL with no container involved.
+* **No silent repair**: a tile that is not on the iMCU grid is refused together with its two
+  nearest aligned placements, and is never moved.
 
-| file | tiles | tile | crop (jpegtran) | assemble | coefdiff | bytes |
-|---|---|---|---|---|---|---|
-| `gopromax1.JPG` | 32 (8x4) | 720x720 | 3.00 s | **0.22 s** | 0 | 3339401 → 3073901 |
-| `qoocam3u.jpg` | 32 (8x4) | 1744x1744 | 15.6 s | **0.93 s** | 0 | 19962157 → 19957637 |
-| `v6m.jpg` | 32 (8x4) | 1632x1632 | 19.2 s | **1.37 s** | 0 | 15099035 → 15094946 |
+## Measured
 
-Peak RSS in the same runs: 109 MiB / 414 MiB / 605 MiB, against 63 / 275 / 483 MiB of
-canvas coefficients — the model is the canvas plus one tile, never one resident tile per
-input.
+32 `jpegtran -crop` windows of a corpus panorama (8x4 grid), reassembled in one pass:
+
+| file | tile | crop (jpegtran) | assemble | coefdiff | bytes |
+|---|---|---|---|---|---|
+| `gopromax1.JPG` | 720x720 | 3.00 s | **0.22 s** | 0 | 3339401 → 3073901 |
+| `qoocam3u.jpg` | 1744x1744 | 15.6 s | **0.93 s** | 0 | 19962157 → 19957637 |
+| `v6m.jpg` | 1632x1632 | 19.2 s | **1.37 s** | 0 | 15099035 → 15094946 |
+
+Peak RSS in the same runs: 109 / 414 / 605 MiB against 63 / 275 / 483 MiB of canvas
+coefficients.  `--jobs 2|4` assembles horizontal bands in parallel and joins them with
+restart markers: on `v6m.jpg` the assembly drops from 3.01 s to **1.16 s** at 4 bands, still
+with 0 coefficients differing.  Full single-pass versus 2- and 4-band figures are in AGENTS.md.
 
 ## Layout
 
 ```
-pyproject.toml
-LICENCE.txt                 WTFPL v2, verbatim
-AGENTS.md                 maintainer/agent contract: invariants, mechanism, milestones
-multidrop/jpeg/headers.py   pure-Python marker walker: SOF/DQT/DHT/SOS/RSTn, opaque APP
-multidrop/jpeg/_shim.c      thin C shim over the classic libjpeg API (cffi, API mode)
-multidrop/jpeg/_memmgr.c    our jpeg_memory_mgr: file-backed coefficient arrays
-multidrop/jpeg/_build.py    compiles the shim against the system libjpeg
-multidrop/jpeg/libjpeg.py   the only module that touches libjpeg
-multidrop/grid.py           placement arithmetic: pixel rectangles to block windows
-multidrop/assemble.py       tiles in, one codestream out: checks, canvas, paste, write
-multidrop/parallel.py       band-parallel assembly: one band per process, then join
-multidrop/splice.py         pure-Python join of band codestreams into one scan
-multidrop/meminfo.py        peak RSS of this process, from /proc
-multidrop/cli.py            the command line: `multidrop info`, `multidrop assemble`
-spike_a.py                  milestone A harness: cross-check, round trip, sizes, RSS
-bench_b.py                  milestone B harness: crop a corpus file, reassemble, verify
-bench_cli.py                benchmark through the CLI: jpegtran -crop grid, then assemble
-tests/                      unit tests (synthetic streams) + corpus round trips
-docs/decisions/             one document per design decision
-reference/                  libjpeg-turbo 2.1.5 sources, read for reference only
+pyproject.toml   Makefile   LICENCE.txt (WTFPL v2, verbatim)   AGENTS.md (contract, milestones)
+multidrop/jpeg/  headers.py (pure-Python marker walker)  _shim.c + _memmgr.c + _build.py
+                 (cffi API-mode shim over classic libjpeg, our jpeg_memory_mgr)
+                 libjpeg.py (the only module that touches libjpeg)
+multidrop/       grid.py (placement arithmetic)  assemble.py  parallel.py  splice.py
+                 meminfo.py  cli.py
+spike_a.py  bench_b.py  bench_cli.py   tests/   docs/decisions/
 ```
 
 ## Build and run
 
-The shim is compiled against the system libjpeg (2.1.5 on this host, `JPEG_LIB_VERSION
-80`):
+The coefficient shim is built on the machine that runs it: cffi in API mode generates C from
+`multidrop/jpeg/_shim.c` (which `#include`s `_memmgr.c`) and the C compiler links that against
+the **host libjpeg**, so the struct layouts come from the real headers of the library we call.
+
+| prerequisite | why | Debian/Ubuntu | Fedora/RHEL |
+|---|---|---|---|
+| C compiler | cffi emits C, `cc` turns it into the extension module | `build-essential` | `gcc` |
+| libjpeg development files | `jpeglib.h`, `jconfig.h` and the `libjpeg` pkg-config entry | `libjpeg-turbo8-dev` | `libjpeg-turbo-devel` |
+| `pkg-config` | finds those two; without it the build falls back to a bare `-ljpeg` | `pkg-config` | `pkgconf` |
+| Python headers | `Python.h` for the extension — uv-managed CPython ships them, a distro Python does not | `python3-dev` | `python3-devel` |
+| libjpeg command-line tools | `jpegtran`, `djpeg`, `cjpeg`: the corpus round trips in `tests/` and `bench_cli.py` need them | `libjpeg-turbo-progs` | `libjpeg-turbo-utils` |
+| GDAL (optional) | `gdalinfo`, a cross-check of the output, never a runtime dependency | `gdal-bin` | `gdal` |
 
 ```sh
 uv venv .venv && uv pip install cffi numpy pytest ruff
-.venv/bin/python -m multidrop.jpeg._build      # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                  # 114 tests, corpus-dependent ones skip
+pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
+.venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
+.venv/bin/python -m pytest -q                    # 114 tests, corpus-dependent ones skip
 ```
+
+`Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make lint`, `make bench`,
+and `make probe`, which prints what the build would link and where the libjpeg headers are —
+the first thing to run when a compile fails on `jconfig.h`.  `make deps` lists the system
+packages of the table above.
+
+Nothing rebuilds the shim by itself.  Until the module exists every libjpeg call fails with
+`the libjpeg shim is not built; run "python -m multidrop.jpeg._build" first`, and after editing
+`_shim.c` or `_memmgr.c` the rebuild must be forced, because cffi does not see the `#include`:
+
+```sh
+make rebuild
+# the same, by hand:
+rm -f multidrop/jpeg/_jpegshim.c multidrop/jpeg/_jpegshim*.so
+.venv/bin/python -m multidrop.jpeg._build
+```
+
+A libjpeg installed outside the default prefix needs `PKG_CONFIG_PATH` to its `.pc` file, or
+`CFLAGS` and `LDFLAGS` for the fallback path.
 
 ## Command line
 
-The package installs one console script, `multidrop` (also reachable as
-`python -m multidrop.cli`).  It is the only part of the project that prints; the library
-only logs.
+One console script, `multidrop` (also `python -m multidrop.cli`).  It is the only part of the
+project that prints; the library only logs.
 
 ```sh
 multidrop info v6m.jpg --grid 8x4          # structure, iMCU grid, cost of one canvas
@@ -71,30 +97,14 @@ multidrop assemble out.jpg --manifest tiles.csv --optimize --report run.json
 multidrop assemble out.jpg --dir tiles --grid 8x4 --jobs 4 --backing file --window 8
 ```
 
-`assemble` takes its tiles either from a directory of same-sized tiles cut in row-major
-order (`--dir` plus `--grid`, default `8x4`) or from a manifest of `x,y,path` lines read
-in order — that order is the painter order, so a later tile wins where two overlap.  A
-manifest line blames itself by number, and a relative tile path is resolved against the
-directory holding the manifest:
+Tiles come either from a directory of same-sized tiles cut in row-major order (`--dir` plus
+`--grid`, default `8x4`) or from a manifest of `x,y,path` lines, read in painter order: a
+later tile wins where two overlap.  A refusal exits 1 naming the constraint that failed and
+writes nothing.  `--json` and `--report FILE` give the run report: canvas, iMCU, placements,
+overlaps, byte counts, mapped and released coefficient bytes, peak RSS.
 
-```
-# x, y, tile        (pixel offsets, must be multiples of the iMCU)
-0,0,tiles/r0c0.jpg
-2880,0,tiles/r0c1.jpg
-```
-
-A refusal exits 1 naming the constraint that failed and writes nothing: a tile that is
-not on the iMCU grid is named together with its two nearest aligned placements, and is
-never moved.  `--json` and `--report FILE` give the machine-readable run report: canvas,
-iMCU, placements, overlapping pairs, byte counts, and for a file-backed run
-the mapped and released coefficient bytes plus the peak RSS of the process.
-
-`--jobs 2` or `--jobs 4` cuts the canvas into that many horizontal bands, assembles one per
-process, and joins their entropy payloads into a single scan: the band joins carry `RSTn`
-restart markers, so the output is one ordinary baseline codestream, not a container.  What
-must be identical is the coefficient array and the decoded frame, and it is; what is not is
-the entropy bytes near a seam, because a restart re-bases the DC predictor.  `--jobs` refuses
-`--optimize`: a scan is preceded by one Huffman table set, while `--optimize` would build one
-per band.  `--jobs 1`, the default, is the untouched single pass with byte-identical output.
-A multi-band run adds `jobs`, `restart_interval`, `mcus`, `markers` and a `bands` list
-(per-band rows, tile count, tiles cut on an edge, seconds, peak RSS) to the report.
+`--jobs 2` or `--jobs 4` assembles that many horizontal bands in their own processes and joins
+their entropy payloads into one scan whose joins carry `RSTn` markers.  Coefficients and
+decoded frame stay identical; the entropy bytes near a seam do not, because a restart re-bases
+the DC predictor (ADR 005).  `--jobs` refuses `--optimize`, which would build one Huffman
+table set per band.  `--jobs 1`, the default, is the untouched single pass, byte-identical.

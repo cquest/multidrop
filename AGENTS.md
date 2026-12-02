@@ -149,7 +149,7 @@ Only `jpeg/libjpeg.py`, `_shim.c` and `_memmgr.c` may touch libjpeg.
 
 ## Repository layout
 ```
-pyproject.toml            AGENTS.md  README.md
+pyproject.toml            AGENTS.md  README.md  Makefile
 LICENCE.txt               WTFPL v2, verbatim
 docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           002-memory-cap-versus-order-of-operations.md
@@ -166,19 +166,28 @@ bench_b.py              milestone B harness: crop a corpus file, reassemble, ver
                         (takes --backing and --window)
 bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop grid,
                         `multidrop assemble` in a child process, then verification
-reference/              libjpeg-turbo 2.1.5 sources, read for reference only, never built
 ```
 
 ## Tooling and style
 * Python >= 3.11, flat package `multidrop/`, `uv`, single `pyproject.toml`.
 * Runtime deps: `cffi`, `numpy`. Dev: `pytest`, `ruff`. Host toolchain used as an oracle:
   `jpegtran`, `djpeg`, `cjpeg`.
+* System prerequisites for the shim build: a C compiler, the libjpeg development files
+  (`jpeglib.h`, `jconfig.h`) and `pkg-config`.  Debian/Ubuntu
+  `build-essential libjpeg-turbo8-dev pkg-config python3-dev libjpeg-turbo-programs`;
+  Fedora/RHEL `gcc libjpeg-turbo-devel pkgconf python3-devel libjpeg-turbo-utils`.
+  `pkg-config --modversion libjpeg` names what the build will link; without `pkg-config` the
+  build falls back to a bare `-ljpeg`, so an out-of-prefix libjpeg needs `PKG_CONFIG_PATH` or
+  `CFLAGS`/`LDFLAGS`.
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
-* Rebuild the shim after editing `_shim.c`: delete `multidrop/jpeg/_jpegshim.c` and
+* Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
+  which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and
   `_jpegshim*.so`, then `.venv/bin/python -m multidrop.jpeg._build`. A silent build
   failure shows up as an undefined symbol at import time, so check the build output.
 * Commands:
   ```sh
+  make shim                                      # build the shim (cffi is incremental)
+  make probe                                     # what the build links, and where the headers are
   .venv/bin/python -m multidrop.jpeg._build
   .venv/bin/python -m pytest -q
   .venv/bin/python -u spike_a.py --optimize      # milestone A campaign
@@ -258,4 +267,6 @@ decoded once per band — there 2 bands are *slower* than one pass.  ADR 005.
 ## Working agreements
 * No git operations from agents: commits, staging and history are handled by the
   maintainer. Leave the working tree dirty and describe what changed instead.
-* `reference/` is read-only context, never imported or built.
+* Upstream sources are not vendored.  A passage cited by file name (`jcmaster.c`,
+  `transupp.c`) means the libjpeg-turbo sources of the matching version, 2.1.5 here;
+  `pkg-config --modversion libjpeg` names the version the shim links against.
