@@ -50,10 +50,15 @@ The coefficient shim is built on the machine that runs it: cffi in API mode gene
 `multidrop/jpeg/_shim.c` (which `#include`s `_memmgr.c`) and the C compiler links that against
 the **host libjpeg**, so the struct layouts come from the real headers of the library we call.
 
+Both libjpeg ABIs are supported: the v6b API (`JPEG_LIB_VERSION 62`, what Debian installs as
+`libjpeg62-turbo-dev`) and the v7/v8 API (70 or 80, as on Ubuntu and Fedora).  `_shim.c` carries
+the field and prototype differences between them; `make probe` prints the ABI of the library the
+build will link.
+
 | prerequisite | why | Debian/Ubuntu | Fedora/RHEL |
 |---|---|---|---|
 | C compiler | cffi emits C, `cc` turns it into the extension module | `build-essential` | `gcc` |
-| libjpeg development files | `jpeglib.h`, `jconfig.h` and the `libjpeg` pkg-config entry | `libjpeg-turbo8-dev` | `libjpeg-turbo-devel` |
+| libjpeg development files | `jpeglib.h`, `jconfig.h` and the `libjpeg` pkg-config entry | Debian `libjpeg62-turbo-dev`, Ubuntu `libjpeg-turbo8-dev` | `libjpeg-turbo-devel` |
 | `pkg-config` | finds those two; without it the build falls back to a bare `-ljpeg` | `pkg-config` | `pkgconf` |
 | Python headers | `Python.h` for the extension — uv-managed CPython ships them, a distro Python does not | `python3-dev` | `python3-devel` |
 | libjpeg command-line tools | `jpegtran`, `djpeg`, `cjpeg`: the corpus round trips in `tests/` and `bench_cli.py` need them | `libjpeg-turbo-progs` | `libjpeg-turbo-utils` |

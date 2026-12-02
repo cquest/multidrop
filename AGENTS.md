@@ -173,12 +173,20 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
 * Runtime deps: `cffi`, `numpy`. Dev: `pytest`, `ruff`. Host toolchain used as an oracle:
   `jpegtran`, `djpeg`, `cjpeg`.
 * System prerequisites for the shim build: a C compiler, the libjpeg development files
-  (`jpeglib.h`, `jconfig.h`) and `pkg-config`.  Debian/Ubuntu
-  `build-essential libjpeg-turbo8-dev pkg-config python3-dev libjpeg-turbo-programs`;
+  (`jpeglib.h`, `jconfig.h`) and `pkg-config`.  Debian
+  `build-essential libjpeg62-turbo-dev pkg-config python3-dev libjpeg-turbo-programs`;
+  Ubuntu `build-essential libjpeg-turbo8-dev pkg-config python3-dev libjpeg-turbo-programs`;
   Fedora/RHEL `gcc libjpeg-turbo-devel pkgconf python3-devel libjpeg-turbo-utils`.
   `pkg-config --modversion libjpeg` names what the build will link; without `pkg-config` the
   build falls back to a bare `-ljpeg`, so an out-of-prefix libjpeg needs `PKG_CONFIG_PATH` or
   `CFLAGS`/`LDFLAGS`.
+* Two build traps, both reported by `make probe`.  `jconfig.h` can sit in a multiarch
+  directory (`/usr/include/x86_64-linux-gnu`) that only some compilers search.  And the
+  **libjpeg ABI differs between distributions**: Debian builds the v6b API
+  (`JPEG_LIB_VERSION 62`), Ubuntu and Fedora the v7/v8 API (70 or 80).  The v6b headers hide
+  `min_DCT_h_scaled_size`, `min_DCT_v_scaled_size`, `jpeg_width`, `jpeg_height`, and hide the
+  `jpeg_mem_src`/`jpeg_mem_dest` prototypes too.  Never use those unguarded: go through
+  `md_min_DCT_is_flat()`, `md_set_jpeg_dims()` and the declarations at the top of `_shim.c`.
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
 * Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
   which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and

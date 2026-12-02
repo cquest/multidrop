@@ -51,12 +51,15 @@ probe:
 	@echo "libs:               $$(pkg-config --libs libjpeg 2>/dev/null || echo '-ljpeg (the build fallback, no -I)')"
 	@echo "headers:            $$(ls -1 /usr/include/jpeglib.h /usr/include/jconfig.h 2>/dev/null || echo 'not both in /usr/include')"
 	@echo "other jconfig.h:    $$(ls -1 /usr/include/*/jconfig.h /usr/local/include/jconfig.h 2>/dev/null | head -1)"
+	@echo "abi:                $$(echo '#include <jconfig.h>' | $${CC:-cc} -E -dM - $$(pkg-config --cflags libjpeg 2>/dev/null) 2>/dev/null | grep -E 'JPEG_LIB_VERSION|LIBJPEG_TURBO_VERSION|MEM_SRCDST_SUPPORTED' | sed 's/\#define //' | tr '\n' ' ')"
 	@echo "compiler:           $$($(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("CC"))' 2>/dev/null)"
 	@echo "built module:       $$(m=$$(ls -1 $(SHIM_DIR)/_jpegshim*.so 2>/dev/null | head -1); echo "$${m:-not built -- run 'make shim'}")"
 
 deps:
-	@echo "Debian/Ubuntu  apt install build-essential libjpeg-turbo8-dev pkg-config python3-dev libjpeg-turbo-progs"
-	@echo "Fedora/RHEL    dnf install gcc libjpeg-turbo-devel pkgconf python3-devel libjpeg-turbo-utils"
+	@echo "Debian       apt install build-essential libjpeg62-turbo-dev pkg-config python3-dev libjpeg-turbo-progs"
+	@echo "Ubuntu       apt install build-essential libjpeg-turbo8-dev pkg-config python3-dev libjpeg-turbo-progs"
+	@echo "Fedora/RHEL  dnf install gcc libjpeg-turbo-devel pkgconf python3-devel libjpeg-turbo-utils"
+	@echo "Both libjpeg ABIs work: v6b (JPEG_LIB_VERSION 62, Debian) and v7/v8 (70 or 80, Ubuntu and Fedora)"
 	@echo "GDAL is optional: gdal-bin / gdal, a cross-check of the output, never a runtime dependency"
 
 venv:

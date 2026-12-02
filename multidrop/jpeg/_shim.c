@@ -25,6 +25,46 @@
 #include <jerror.h>
 #include <jmorecfg.h>
 
+/*
+ * Two libjpeg ABIs are in use.  The v6b ABI (`JPEG_LIB_VERSION 62`, what Debian
+ * ships as `libjpeg62-turbo-dev`) has no smart-scaling support: it carries a
+ * single `min_DCT_scaled_size`, and `jpeg_width`/`jpeg_height` exist only from
+ * `JPEG_LIB_VERSION 70` on.  The macros below keep the two paths equivalent:
+ * where there is no scaling, the one field is always DCTSIZE and the encoder
+ * derives its block grid from `image_width`, so there is nothing to set.
+ */
+#if JPEG_LIB_VERSION >= 70
+#define md_min_DCT_is_flat(cinfo)                                            \
+  ((cinfo)->min_DCT_h_scaled_size == DCTSIZE &&                              \
+   (cinfo)->min_DCT_v_scaled_size == DCTSIZE)
+#define md_set_jpeg_dims(cinfo, w, h)                                        \
+  ((cinfo)->jpeg_width = (w), (cinfo)->jpeg_height = (h))
+#else
+#define md_min_DCT_is_flat(cinfo) ((cinfo)->min_DCT_scaled_size == DCTSIZE)
+#define md_set_jpeg_dims(cinfo, w, h)                                        \
+  ((void)(w), (void)(h))
+#endif
+
+/*
+ * The memory source and destination managers are the other place where the v6b
+ * build hides an API the library really has: jpeglib.h declares jpeg_mem_src
+ * and jpeg_mem_dest only for `JPEG_LIB_VERSION >= 80 || MEM_SRCDST_SUPPORTED`,
+ * and Debian's libjpeg62-turbo-dev defines neither (its jconfig.h even leaves
+ * MEM_SRCDST_SUPPORTED undefined at version 80).  Both symbols are exported by
+ * every libjpeg-turbo since 1.5, so declare them here.  A genuine IJG v6b has
+ * no such symbols: say so here rather than at link time.
+ */
+#if !(JPEG_LIB_VERSION >= 80 || defined(MEM_SRCDST_SUPPORTED))
+# ifdef LIBJPEG_TURBO_VERSION
+EXTERN(void) jpeg_mem_dest(j_compress_ptr cinfo, unsigned char **outbuffer,
+                           unsigned long *outsize);
+EXTERN(void) jpeg_mem_src(j_decompress_ptr cinfo, const unsigned char *inbuffer,
+                          unsigned long insize);
+# else
+#  error "this libjpeg has no jpeg_mem_src / jpeg_mem_dest: build against libjpeg-turbo (Debian libjpeg62-turbo-dev, Ubuntu libjpeg-turbo8-dev)"
+# endif
+#endif
+
 #define md_max(a, b) ((a) > (b) ? (a) : (b))
 
 typedef struct md_ctx {
@@ -348,7 +388,8 @@ int md_coef_copy(md_ctx *ctx, int ci, unsigned int row, unsigned int nrows,
  * hold virtual coefficient arrays sized from the output image, because
  * jpeg_copy_critical_parameters() copies the sampling factors but not the block
  * grid: the compressor derives that grid inside jpeg_write_coefficients(), from
- * jpeg_width and jpeg_height, which it reads without recomputing (initial_setup
+ * jpeg_width and jpeg_height on the v7 ABI (from image_width on the v6b ABI),
+ * which it reads without recomputing (initial_setup
  * skips jpeg_calc_jpeg_dimensions when transcode_only is set).  Sizing the
  * canvas from the compressor before that point reads uninitialized values, which
  * is how a request_virt_barray(blocksperrow = 0) and a SIGFPE in jmemmgr happen.
@@ -483,16 +524,14 @@ int md_canvas_write_begin(md_ctx *self, md_ctx *tile, int optimize_coding,
 
   /* DCT scaling is out of scope: a scaled source carries a min_DCT size other
    * than 8 and its block grid would not match the canvas grid. */
-  if (tile->cinfo.min_DCT_h_scaled_size != DCTSIZE ||
-      tile->cinfo.min_DCT_v_scaled_size != DCTSIZE)
+  if (!md_min_DCT_is_flat(&tile->cinfo))
     return -3;
 
   jpeg_mem_dest(&self->dst, &self->lib_out, &self->lib_bytes);
   jpeg_copy_critical_parameters(&tile->cinfo, &self->dst);
   self->dst.image_width = self->canvas_px_w;
   self->dst.image_height = self->canvas_px_h;
-  self->dst.jpeg_width = self->canvas_px_w;
-  self->dst.jpeg_height = self->canvas_px_h;
+  md_set_jpeg_dims(&self->dst, self->canvas_px_w, self->canvas_px_h);
   self->dst.optimize_coding = optimize_coding ? TRUE : FALSE;
   /* A restart interval makes the encoder flush every N MCUs and write RSTn,
    * which is what lets a band boundary become a legal reset point.  The count
