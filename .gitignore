@@ -3,6 +3,9 @@ __pycache__/
 .venv/
 .ruff_cache/
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 
 # cffi build products: regenerate with "python -m multidrop.jpeg._build"
 multidrop/jpeg/_jpegshim.c

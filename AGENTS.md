@@ -172,7 +172,7 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
 
 ## Tooling and style
 * Python >= 3.11, flat package `multidrop/`, `uv`, single `pyproject.toml`.
-* Runtime deps: `cffi`, `numpy`. Dev: `pytest`, `ruff`. Host toolchain used as an oracle:
+* Runtime deps: `cffi`, `numpy`. Dev: `pytest`, `pytest-cov`, `ruff`. Host toolchain used as an oracle:
   `jpegtran`, `djpeg`, `cjpeg`.
 * System prerequisites for the shim build: a C compiler, the libjpeg development files
   (`jpeglib.h`, `jconfig.h`) and `pkg-config`.  Debian
@@ -197,6 +197,13 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   The probe prints `header abi` and `library abi` side by side, because a development
   package and a runtime library of different series disagree on every struct layout.
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
+* Coverage: `make coverage` (`pytest --cov`; configuration in `pyproject.toml`, branch
+  coverage of `multidrop/` only — the coefficient copy itself is C, measured by the corpus
+  round trips, not by coverage.py).  Baseline measured: **82.7 %** over 141 tests.
+  `parallel = true` only keeps data files apart: coverage.py cannot follow the forked band
+  workers, and its `concurrency = ["multiprocessing"]` option is unusable here because the
+  patch re-imports numpy in the parent (`cannot load module more than once per process`), so
+  `parallel._assemble_band` is covered by a direct in-process call in `tests/test_parallel.py`.
 * Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
   which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and
   `_jpegshim*.so`, then `.venv/bin/python -m multidrop.jpeg._build`. A silent build
@@ -207,6 +214,7 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   make probe                                     # what the build links, and where the headers are
   .venv/bin/python -m multidrop.jpeg._build
   .venv/bin/python -m pytest -q
+  make coverage                                  # branch coverage of the Python side
   .venv/bin/python -u spike_a.py --optimize      # milestone A campaign
   .venv/bin/python bench_b.py <file> --grid 8x4  # milestone B campaign
   .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files

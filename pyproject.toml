@@ -10,7 +10,7 @@ dependencies = ["cffi>=1.16", "numpy>=1.24"]
 multidrop = "multidrop.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -30,3 +30,24 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
+
+# Coverage of the Python side only: the coefficient copy itself lives in `_shim.c` and
+# `_memmgr.c`, which the C toolchain measures, not coverage.py.
+[tool.coverage.run]
+source = ["multidrop"]
+branch = true
+# parallel.py runs its bands in forked processes, and coverage.py cannot follow them: its
+# multiprocessing patch re-imports numpy in the parent and dies ("cannot load module more
+# than once per process").  parallel=true only keeps the data files of whatever does run
+# separate; the worker body itself is covered by a direct in-process call in
+# tests/test_parallel.py.
+parallel = true
+
+[tool.coverage.report]
+precision = 1
+show_missing = true
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

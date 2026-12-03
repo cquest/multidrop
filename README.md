@@ -73,19 +73,23 @@ compiling and names the directories, the compiler's own error and the package to
 | GDAL (optional) | `gdalinfo`, a cross-check of the output, never a runtime dependency | `gdal-bin` | `gdal` |
 
 ```sh
-uv venv .venv && uv pip install cffi numpy pytest ruff
+uv venv .venv && uv pip install cffi numpy pytest pytest-cov ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                    # 139 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q                    # 141 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q --cov              # 82.7 % branch coverage of the Python side
 ```
 
-`Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make lint`, `make bench`,
-and `make probe` — the same measurements `build()` takes before compiling
-(`python -m multidrop.jpeg._build --probe`, which runs even before cffi is installed): the
-compiler, the pkg-config flags, the libjpeg the compiler links, where each header is, and the
-ABI of the headers next to the ABI of the library.  Run it first whenever a compile fails on
-`jconfig.h` or dies with an undefined symbol.  `make deps` lists the system packages of the
-table above.
+`Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make coverage`,
+`make lint`, `make bench`, and `make probe` — the same measurements `build()` takes before
+compiling (`python -m multidrop.jpeg._build --probe`, which runs even before cffi is
+installed): the compiler, the pkg-config flags, the libjpeg the compiler links, where each
+header is, and the ABI of the headers next to the ABI of the library.  Run it first whenever
+a compile fails on `jconfig.h` or dies with an undefined symbol.  `make deps` lists the system
+packages of the table above.
+
+Coverage is the Python side only: the coefficient copy itself lives in `_shim.c` and
+`_memmgr.c`, and those are measured by the corpus round trips, not by coverage.py.
 
 Nothing rebuilds the shim by itself.  Until the module exists every libjpeg call fails with
 `the libjpeg shim is not built; run "python -m multidrop.jpeg._build" first`, and after editing
