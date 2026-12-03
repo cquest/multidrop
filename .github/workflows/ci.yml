@@ -1,0 +1,87 @@
+# The four reference panoramas are not in this repository, so the suite seeds its own
+# fixtures: spike_a.seed_image() codes a gradient at the corpus raster size when no
+# panorama is present.  Only the corpus-dependent tests then skip.  Measured on this
+# configuration: 118 passed, 14 skipped, 84.2 % branch coverage, floor 80 %.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip ruff
+      - run: ruff check .
+      - run: ruff format --check multidrop tests paths.py bench_b.py bench_cli.py spike_a.py
+
+  # libjpeg-turbo built against the v7/v8 API (JPEG_LIB_VERSION 70 or 80), which is what
+  # Ubuntu ships.  The shim is compiled from scratch on every runner: that build is the
+  # product, so it is what we want to see fail.
+  test:
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libjpeg-turbo8-dev libjpeg-turbo-progs
+      - run: python -m pip install --upgrade pip cffi numpy pytest pytest-cov ruff
+      - name: What the build links, and the ABI it targets
+        run: make probe PYTHON=python
+      - name: Suite, with branch coverage and the 80 % floor
+        run: make coverage PYTHON=python COV=--cov-report=xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}-py${{ matrix.python }}
+          path: coverage.xml
+          retention-days: 14
+
+  # The other ABI, reported by users: Debian builds libjpeg-turbo against the v6b API
+  # (JPEG_LIB_VERSION 62), whose headers hide min_DCT_h_scaled_size, min_DCT_v_scaled_size,
+  # jpeg_width, jpeg_height and the jpeg_mem_src / jpeg_mem_dest prototypes.  This job is
+  # the runtime guard for the compatibility layer at the top of multidrop/jpeg/_shim.c.
+  debian-v6b:
+    needs: lint
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # actions/checkout needs git, and the bare debian image has none.
+      - name: Prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          apt-get install -y --no-install-recommends make pkg-config build-essential \
+            python3 python3-dev python3-venv python3-pip \
+            libjpeg62-turbo-dev libjpeg-turbo-progs
+      - name: Virtualenv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install cffi numpy pytest pytest-cov
+      - run: make probe
+      - run: make test
