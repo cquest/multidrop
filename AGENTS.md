@@ -72,10 +72,10 @@ Standalone library
   differential frames, 12-bit precision, non-JPEG input, truncated streams.
 
 ## Corpus and fixtures
-* Real panoramas: `/home/llm/projects/panocog/test-data` (four files, 5760x2880 to
-  13888x6944, `gopromax1.JPG` 4:2:2 + MPO + Exif thumbnail, `intax4.jpg` 4:2:0 with one
-  shared quant table, `qoocam3u.jpg` irregular h2v2+h1v1, `v6m.jpg` 4:4:4 and a real
-  partial MCU row). Integration tests skip with an explicit message when absent.
+* Real panoramas: four files, 5760x2880 to 13888x6944, `gopromax1.JPG` 4:2:2 + MPO +
+  Exif thumbnail, `instax4.jpg` 4:2:0 with one shared quant table, `qoocam3u.jpg`
+  irregular h2v2+h1v1, `v6m.jpg` 4:4:4 and a real partial MCU row.  `paths.corpus_dir()`
+  resolves them in this order: `MULTIDROP_CORPUS`, then `test_data/` in the repository.
 * Synthetic streams: `tests/jpegbuild.py` builds codestreams from raw segments
   (`frame(marker, width, height, precision, specs)`, `quant_table`, `huff_table`,
   `scan_start`, `codestream`, `restart_entropy`) — that is how the lossless,
@@ -152,6 +152,10 @@ Only `jpeg/libjpeg.py`, `_shim.c` and `_memmgr.c` may touch libjpeg.
 ## Repository layout
 ```
 pyproject.toml            AGENTS.md  README.md  Makefile
+paths.py                  corpus and fixture directories, one search shared by
+                          tests/, spike_a.py and the benches
+.github/workflows/        ci.yml: ruff, an Ubuntu matrix on the v7/v8 ABI,
+                          a debian:trixie job on the v6b ABI
 LICENCE.txt               WTFPL v2, verbatim
 docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           002-memory-cap-versus-order-of-operations.md
@@ -206,6 +210,19 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   workers, and its `concurrency = ["multiprocessing"]` option is unusable here because the
   patch re-imports numpy in the parent (`cannot load module more than once per process`), so
   `parallel._assemble_band` is covered by a direct in-process call in `tests/test_parallel.py`.
+* CI (`.github/workflows/ci.yml`, on pushes to `main` and pull requests): `lint` (ruff); a
+  matrix of Ubuntu 22.04/24.04 × Python 3.11/3.13 running `make probe` then
+  `make coverage COV=--cov-report=xml` — the v7/v8 libjpeg ABI, `coverage.xml` kept as an
+  artifact, no external coverage service, floor `--cov-fail-under=80`; and a `debian:trixie`
+  container job on the **v6b ABI** (`libjpeg62-turbo-dev`), which is the only runtime check of
+  the compatibility layer at the top of `_shim.c` (until that job has run, treat the layer as
+  compile-checked only).  The corpus is not in the repository, so CI seeds its fixtures with
+  `spike_a.seed_image()` — a gradient with one hard edge, encoded at the corpus raster size —
+  and the 14 corpus-dependent tests skip: measured **118 passed, 14 skipped, 84.2 %** in 10 s.
+  `paths.corpus_dir()` (root module, shared by the suite, `spike_a.py` and the benches) resolves
+  the corpus: `MULTIDROP_CORPUS`, then `test_data/` in the repository, then the maintainer's
+  external copy; `MULTIDROP_FIXTURES` relocates the generated fixtures.  Committing `test_data/`
+  would make the CI jobs run the corpus tests too.
 * Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
   which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and
   `_jpegshim*.so`, then `.venv/bin/python -m multidrop.jpeg._build`. A silent build
@@ -217,6 +234,7 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   .venv/bin/python -m multidrop.jpeg._build
   .venv/bin/python -m pytest -q
   make coverage                                  # branch coverage of the Python side
+  env MULTIDROP_CORPUS=/nonexistent make coverage  # the CI configuration, corpus tests skip
   .venv/bin/python -u spike_a.py --optimize      # milestone A campaign
   .venv/bin/python bench_b.py <file> --grid 8x4  # milestone B campaign
   .venv/bin/python bench_cli.py --grid 8x4 --optimize  # CLI benchmark, all four files
@@ -230,13 +248,19 @@ Milestone B, 32 tiles (8x4) per file, one process per file:
 
 | file | tile | crop (jpegtran) | assemble | peak RSS | coefdiff | bytes |
 |---|---|---|---|---|---|---|
-| `gopromax1.JPG` | 720x720 | 3.00 s | **0.22 s** | 109 MiB | 0 | 3339401 → 3073901 |
-| `qoocam3u.jpg` | 1744x1744 | 15.6 s | **0.93 s** | 414 MiB | 0 | 19962157 → 19957637 |
+| `gopromax1.JPG` | 720x720 | 3.36 s | **0.27 s** | 109 MiB | 0 | 3588220 → 3853600 |
+| `qoocam3u.jpg` | 1744x1744 | 15.5 s | **0.93 s** | 406 MiB | 0 | 17911562 → 18030627 |
 | `v6m.jpg` | 1632x1632 | 19.2 s | **1.37 s** | 605 MiB | 0 | 15099035 → 15094946 |
 
 Budget was ≤ 1.5 s on `qoocam3u.jpg`; the reference recipe of 31 chained `jpegtran
--drop` passes takes 10.1 s there. Payload sizes land within 0.03 % of the source (the
-−7.95 % on `gopromax1.JPG` is metadata dropped by `-copy none`).
+-drop` passes takes 10.1 s there.  Payload sizes land within 0.7 % of the source.
+`gopromax1.JPG` is the exception (+7.4 %) and the cause is measured and external: that file
+is coded with optimized Huffman tables (DHT payloads 28/132/28/99 B), `jpegtran -crop`
+re-emits the standard Annex-K tables (29/179/29/179 B) in every window, and its own full
+transcode is 3853600 B — exactly the size we produce from those tiles.  The assembler
+reproduces the *tiles'* tables byte for byte, as promised.  Asking for table optimization
+removes the effect: `multidrop assemble --optimize` on the same 32 tiles gives 3523892 B,
+1.8 % below the source, with 0 coefficients differing.
 
 Milestone F, the same 8x4 grids through `multidrop assemble --jobs`, same tiles
 (`--reuse`), `--backing file --window 8`, one process per band.  `wall` is the CLI
@@ -245,9 +269,9 @@ tiles a band boundary split, `coeff` the coefficients differing from the source:
 
 | file | planes | wall 1 / 2 / 4 bands | speedup | peak 1 / 2 / 4 | interval, markers at 4 | work at 4 | cuts | coeff |
 |---|---|---|---|---|---|---|---|---|
-| `gopromax1.JPG` | 63 MiB | 0.66 / 0.62 / **0.49 s** | 1.35× | 83 / 45 / 45 MiB | 32400, 3 | 0.42 s | 0 | 0 |
-| `intax4.jpg` | 242 MiB | 1.91 / 1.59 / **1.23 s** | 1.55× | 112 / 106 / 101 MiB | 61952, 3 | 1.78 s | 0 | 0 |
-| `qoocam3u.jpg` | 275 MiB | **1.59** / 1.76 / 1.52 s | 1.05× | 139 / 152 / 155 MiB | 868, 433 | 2.29 s | 16 | 0 |
+| `gopromax1.JPG` | 63 MiB | 0.84 / 0.85 / **0.52 s** | 1.62× | 84 / 52 / 51 MiB | 32400, 3 | 0.46 s | 0 | 0 |
+| `instax4.jpg` | 242 MiB | 1.91 / 1.59 / **1.23 s** | 1.55× | 112 / 106 / 101 MiB | 61952, 3 | 1.78 s | 0 | 0 |
+| `qoocam3u.jpg` | 275 MiB | 2.24 / 1.37 / **1.18 s** | 1.90× | 133 / 142 / 136 MiB | 868, 433 | 1.98 s | 16 | 0 |
 | `v6m.jpg` | 483 MiB | 3.01 / 2.32 / **1.16 s** | 2.60× | 129 / 122 / 125 MiB | 1625, 812 | 2.26 s | 32 | 0 |
 
 Every row reproduced the source's decoded frame digest with zero differing samples outside
@@ -256,7 +280,13 @@ window, which is why 483 MiB goes from 3.01 s to 1.16 s.  `work` always exceeds 
 the workers really overlap; the speedup is not 4× because the splice, the process start and
 the page-cache warm-up stay serial.  Bands are not free: on `qoocam3u.jpg` the tile rows are
 109 iMCU rows while the bands are 109/109/108/108, so 16 tiles straddle a boundary and are
-decoded once per band — there 2 bands are *slower* than one pass.  ADR 005.
+decoded once per band — the band times then sum to 1.98 s against the 2.24 s a single pass
+needed, and the wall time still drops to 1.18 s because the bands overlap.  Cutting tiles on
+their own row boundaries would remove that double decode; it is a caller-side grid choice, not
+a mechanism change.  The `gopromax1.JPG` and `qoocam3u.jpg` rows were re-measured after the
+corpus files were refreshed (the new `gopromax1.JPG` is 3.59 MB, carries restart markers and
+is coded with optimized Huffman tables); `instax4.jpg` and `v6m.jpg` are unchanged files.
+ADR 005.
 
 ## Milestones
 | Milestone | Content | Gate |

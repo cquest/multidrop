@@ -66,12 +66,15 @@ test: shim
 # which the C toolchain measures.  coverage.py cannot follow the forked band workers of
 # parallel.py, so their body is exercised by a direct in-process call in
 # tests/test_parallel.py; `parallel = true` in pyproject.toml only keeps data files apart.
+# Measured: 84.7 % with the corpus, 84.2 % without it (CI), hence the 80 % floor.
+COV ?= --cov-report=term-missing
+FLOOR ?= 80
 coverage: shim
-	$(PYTHON) -m pytest -q --cov --cov-report=term-missing
+	$(PYTHON) -m pytest -q --cov --cov-fail-under=$(FLOOR) $(COV)
 
 lint:
 	$(PYTHON) -m ruff check .
-	$(PYTHON) -m ruff format --check multidrop tests bench_b.py bench_cli.py spike_a.py
+	$(PYTHON) -m ruff format --check multidrop tests paths.py bench_b.py bench_cli.py spike_a.py
 
 format:
 	$(PYTHON) -m ruff format multidrop tests bench_b.py bench_cli.py spike_a.py

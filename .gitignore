@@ -5,7 +5,12 @@ __pycache__/
 .pytest_cache/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
+
+# packaging artifacts (a wheel build leaves these behind)
+build/
+*.egg-info/
 
 # cffi build products: regenerate with "python -m multidrop.jpeg._build"
 multidrop/jpeg/_jpegshim.c

@@ -2,7 +2,8 @@
 
 [![AI:W WRITE](https://img.shields.io/badge/AI-WRITE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://0rwx.com)
 ![license: WTFPL](https://img.shields.io/badge/license-WTFPL-green)
-![python: 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![python: 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+[![CI](https://github.com/cquest/multidrop/actions/workflows/ci.yml/badge.svg)](https://github.com/cquest/multidrop/actions/workflows/ci.yml)
 
 
 **Lossless rebuild of one JPEG codestream from many JPEG codestreams** — the inverse of a
@@ -28,12 +29,16 @@ canvas decodes to exactly what the source decoded to.
 
 | file | tile | crop (jpegtran) | assemble | coefdiff | bytes |
 |---|---|---|---|---|---|
-| `gopromax1.JPG` | 720x720 | 3.00 s | **0.22 s** | 0 | 3339401 → 3073901 |
-| `qoocam3u.jpg` | 1744x1744 | 15.6 s | **0.93 s** | 0 | 19962157 → 19957637 |
+| `gopromax1.JPG` | 720x720 | 3.36 s | **0.27 s** | 0 | 3588220 → 3853600 |
+| `qoocam3u.jpg` | 1744x1744 | 15.5 s | **0.93 s** | 0 | 17911562 → 18030627 |
 | `v6m.jpg` | 1632x1632 | 19.2 s | **1.37 s** | 0 | 15099035 → 15094946 |
 
-Peak RSS in the same runs: 109 / 414 / 605 MiB against 63 / 275 / 483 MiB of canvas
-coefficients.  `--jobs 2|4` assembles horizontal bands in parallel and joins them with
+Peak RSS in the same runs: 109 / 406 / 605 MiB against 63 / 275 / 483 MiB of canvas
+coefficients.  The growth on `gopromax1.JPG` is the crop stage, not the copy: that file is
+coded with optimized Huffman tables, `jpegtran -crop` replaces them with the standard tables
+in every window (+10 % of payload), and the assembler reproduces the tiles' tables faithfully.
+Assembling those same tiles with `--optimize` gives 3523892 bytes, 1.8 % below the source.
+`--jobs 2|4` assembles horizontal bands in parallel and joins them with
 restart markers: on `v6m.jpg` the assembly drops from 3.01 s to **1.16 s** at 4 bands, still
 with 0 coefficients differing.  Full single-pass versus 2- and 4-band figures are in AGENTS.md.
 
@@ -77,7 +82,7 @@ uv venv .venv && uv pip install cffi numpy pytest pytest-cov ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
 .venv/bin/python -m pytest -q                    # 141 tests, corpus-dependent ones skip
-.venv/bin/python -m pytest -q --cov              # 84.7 % branch coverage of the Python side
+.venv/bin/python -m pytest -q --cov              # 84.7 % branch coverage, floor 80 %
 ```
 
 `Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make coverage`,
@@ -90,6 +95,7 @@ packages of the table above.
 
 Coverage is the Python side only: the coefficient copy itself lives in `_shim.c` and
 `_memmgr.c`, and those are measured by the corpus round trips, not by coverage.py.
+`make coverage` enforces the floor: `--cov-fail-under=80`, overridable with `FLOOR=…`.
 
 Nothing rebuilds the shim by itself.  Until the module exists every libjpeg call fails with
 `the libjpeg shim is not built; run "python -m multidrop.jpeg._build" first`, and after editing
