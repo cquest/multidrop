@@ -63,9 +63,9 @@ test: shim
 	$(PYTHON) -m pytest -q
 
 # The Python side only: the coefficient copy itself lives in `_shim.c` and `_memmgr.c`,
-# which the C toolchain measures.  `parallel = true` in pyproject.toml makes the forked
-# band workers of parallel.py write their own data file, so their code counts too, and
-# pytest-cov combines the files itself.
+# which the C toolchain measures.  coverage.py cannot follow the forked band workers of
+# parallel.py, so their body is exercised by a direct in-process call in
+# tests/test_parallel.py; `parallel = true` in pyproject.toml only keeps data files apart.
 coverage: shim
 	$(PYTHON) -m pytest -q --cov --cov-report=term-missing
 

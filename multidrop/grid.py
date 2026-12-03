@@ -297,38 +297,3 @@ def plan_paste(
         )
         for start in range(0, rows, group)
     ]
-
-
-def uncovered(canvas: Rect, placed: list[Rect]) -> list[Rect]:
-    """Bands of the canvas no tile covers, as pixel rectangles.
-
-    Only used for reporting and for the explicit zero-fill path; a canvas opened
-    with ``pre_zero`` already holds zeros there.
-    """
-    if not placed:
-        return [canvas]
-    rows: list[Rect] = []
-    for y in range(canvas.y, canvas.bottom):
-        gaps: list[tuple[int, int]] = []
-        covered: list[tuple[int, int]] = sorted(
-            (r.x, r.right) for r in placed if r.y <= y < r.bottom
-        )
-        cursor = canvas.x
-        for left, right in covered:
-            if left > cursor:
-                gaps.append((cursor, left))
-            cursor = max(cursor, right)
-        if cursor < canvas.right:
-            gaps.append((cursor, canvas.right))
-        for left, right in gaps:
-            if right > left:
-                rows.append(Rect(left, y, right - left, 1))
-    merged: list[Rect] = []
-    for gap in rows:
-        for slot, band in enumerate(merged):
-            if band.x == gap.x and band.w == gap.w and band.bottom == gap.y:
-                merged[slot] = Rect(band.x, band.y, band.w, band.h + 1)
-                break
-        else:
-            merged.append(gap)
-    return merged

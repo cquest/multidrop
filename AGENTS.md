@@ -199,7 +199,9 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
 * Coverage: `make coverage` (`pytest --cov`; configuration in `pyproject.toml`, branch
   coverage of `multidrop/` only — the coefficient copy itself is C, measured by the corpus
-  round trips, not by coverage.py).  Baseline measured: **82.7 %** over 141 tests.
+  round trips, not by coverage.py).  Baseline measured: **84.7 %** over 141 tests; the first
+  run is what surfaced the dead `grid.uncovered()` helper, whose removal accounts for two of
+  the points.
   `parallel = true` only keeps data files apart: coverage.py cannot follow the forked band
   workers, and its `concurrency = ["multiprocessing"]` option is unusable here because the
   patch re-imports numpy in the parent (`cannot load module more than once per process`), so

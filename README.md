@@ -77,7 +77,7 @@ uv venv .venv && uv pip install cffi numpy pytest pytest-cov ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
 .venv/bin/python -m pytest -q                    # 141 tests, corpus-dependent ones skip
-.venv/bin/python -m pytest -q --cov              # 82.7 % branch coverage of the Python side
+.venv/bin/python -m pytest -q --cov              # 84.7 % branch coverage of the Python side
 ```
 
 `Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make coverage`,
