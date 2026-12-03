@@ -22,7 +22,7 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip ruff
       - run: ruff check .
-      - run: ruff format --check multidrop tests paths.py bench_b.py bench_cli.py spike_a.py
+      - run: ruff format --check multidrop tests paths.py
 
   # libjpeg-turbo built against the v7/v8 API (JPEG_LIB_VERSION 70 or 80), which is what
   # Ubuntu ships.  The shim is compiled from scratch on every runner: that build is the
