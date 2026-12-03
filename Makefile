@@ -43,16 +43,9 @@ rebuild:
 	rm -f $(GEN_C) $(GEN_O) $(SHIM_DIR)/_jpegshim*.so
 	$(PYTHON) -m multidrop.jpeg._build
 
-# A libjpeg outside the default include path shows up here as a missing
-# jconfig.h; CPATH and PKG_CONFIG_PATH are the two variables that fix it.
+# The build measures all of this itself; the same facts come from one place.
 probe:
-	@echo "pkg-config version: $$(pkg-config --modversion libjpeg 2>/dev/null || echo 'pkg-config does not know libjpeg')"
-	@echo "cflags:             $$(pkg-config --cflags libjpeg 2>/dev/null)"
-	@echo "libs:               $$(pkg-config --libs libjpeg 2>/dev/null || echo '-ljpeg (the build fallback, no -I)')"
-	@echo "headers:            $$(ls -1 /usr/include/jpeglib.h /usr/include/jconfig.h 2>/dev/null || echo 'not both in /usr/include')"
-	@echo "other jconfig.h:    $$(ls -1 /usr/include/*/jconfig.h /usr/local/include/jconfig.h 2>/dev/null | head -1)"
-	@echo "abi:                $$(echo '#include <jconfig.h>' | $${CC:-cc} -E -dM - $$(pkg-config --cflags libjpeg 2>/dev/null) 2>/dev/null | grep -E 'JPEG_LIB_VERSION|LIBJPEG_TURBO_VERSION|MEM_SRCDST_SUPPORTED' | sed 's/\#define //' | tr '\n' ' ')"
-	@echo "compiler:           $$($(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("CC"))' 2>/dev/null)"
+	@$(PYTHON) -m multidrop.jpeg._build --probe
 	@echo "built module:       $$(m=$$(ls -1 $(SHIM_DIR)/_jpegshim*.so 2>/dev/null | head -1); echo "$${m:-not built -- run 'make shim'}")"
 
 deps:

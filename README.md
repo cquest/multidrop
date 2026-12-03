@@ -1,5 +1,10 @@
 # multidrop
 
+[![AI:W WRITE](https://img.shields.io/badge/AI-WRITE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://0rwx.com)
+![license: WTFPL](https://img.shields.io/badge/license-WTFPL-green)
+![python: 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+
+
 **Lossless rebuild of one JPEG codestream from many JPEG codestreams** — the inverse of a
 multi-crop — by stitching **DCT coefficients**, never pixels: no requantization, no second
 colour transform, no chroma resampling.  The tiles' coefficients are copied verbatim, so the
@@ -40,7 +45,7 @@ multidrop/jpeg/  headers.py (pure-Python marker walker)  _shim.c + _memmgr.c + _
                  (cffi API-mode shim over classic libjpeg, our jpeg_memory_mgr)
                  libjpeg.py (the only module that touches libjpeg)
 multidrop/       grid.py (placement arithmetic)  assemble.py  parallel.py  splice.py
-                 meminfo.py  cli.py
+                 meminfo.py  naming.py (tile names `C_L.jpg`)  cli.py
 spike_a.py  bench_b.py  bench_cli.py   tests/   docs/decisions/
 ```
 
@@ -52,8 +57,11 @@ the **host libjpeg**, so the struct layouts come from the real headers of the li
 
 Both libjpeg ABIs are supported: the v6b API (`JPEG_LIB_VERSION 62`, what Debian installs as
 `libjpeg62-turbo-dev`) and the v7/v8 API (70 or 80, as on Ubuntu and Fedora).  `_shim.c` carries
-the field and prototype differences between them; `make probe` prints the ABI of the library the
-build will link.
+the field and prototype differences between them.  The build also passes the directories
+distros actually keep the headers in — pkg-config's, `/usr/include`, `/usr/include/<multiarch>`
+and `/usr/local/include` — because `jconfig.h` is a multiarch file on Debian and upstream clang
+does not search that directory on its own.  When even those miss it, the build stops before
+compiling and names the directories, the compiler's own error and the package to install.
 
 | prerequisite | why | Debian/Ubuntu | Fedora/RHEL |
 |---|---|---|---|
@@ -68,13 +76,16 @@ build will link.
 uv venv .venv && uv pip install cffi numpy pytest ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                    # 114 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q                    # 139 tests, corpus-dependent ones skip
 ```
 
 `Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make lint`, `make bench`,
-and `make probe`, which prints what the build would link and where the libjpeg headers are —
-the first thing to run when a compile fails on `jconfig.h`.  `make deps` lists the system
-packages of the table above.
+and `make probe` — the same measurements `build()` takes before compiling
+(`python -m multidrop.jpeg._build --probe`, which runs even before cffi is installed): the
+compiler, the pkg-config flags, the libjpeg the compiler links, where each header is, and the
+ABI of the headers next to the ABI of the library.  Run it first whenever a compile fails on
+`jconfig.h` or dies with an undefined symbol.  `make deps` lists the system packages of the
+table above.
 
 Nothing rebuilds the shim by itself.  Until the module exists every libjpeg call fails with
 `the libjpeg shim is not built; run "python -m multidrop.jpeg._build" first`, and after editing
@@ -102,11 +113,17 @@ multidrop assemble out.jpg --manifest tiles.csv --optimize --report run.json
 multidrop assemble out.jpg --dir tiles --grid 8x4 --jobs 4 --backing file --window 8
 ```
 
-Tiles come either from a directory of same-sized tiles cut in row-major order (`--dir` plus
-`--grid`, default `8x4`) or from a manifest of `x,y,path` lines, read in painter order: a
-later tile wins where two overlap.  A refusal exits 1 naming the constraint that failed and
-writes nothing.  `--json` and `--report FILE` give the run report: canvas, iMCU, placements,
-overlaps, byte counts, mapped and released coefficient bytes, peak RSS.
+Tiles come either from a directory of same-sized tiles (`--dir` plus `--grid`, default
+`8x4`) or from a manifest of `x,y,path` lines, read in painter order: a later tile wins
+where two overlap.  In the directory form a name of the shape `C_L.jpg` — column `C`, row
+`L` — carries the position of its own tile, so `7_2.jpg` lands in column 7 of the third tile
+row, and the tiles are taken row first then column whatever the order of the names.  The
+numbers are read as integers, which makes `07_2.jpg` the same cell as `7_2.jpg`; two names
+on one cell, a cell outside `--grid`, and a directory that mixes both naming rules are all
+refusals.  A cell with no tile stays a hole, zero-filled.  A refusal exits 1 naming the
+constraint that failed and writes nothing.  `--json` and `--report FILE` give the run
+report: canvas, iMCU, placements, overlaps, byte counts, mapped and released coefficient
+bytes, peak RSS.
 
 `--jobs 2` or `--jobs 4` assembles that many horizontal bands in their own processes and joins
 their entropy payloads into one scan whose joins carry `RSTn` markers.  Coefficients and

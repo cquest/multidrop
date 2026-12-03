@@ -144,7 +144,9 @@ manager. Layers: `jpeg/headers.py` (pure Python) → `jpeg/libjpeg.py`
 (`CoefficientSource`, `Canvas`, `LibjpegError`, `abi_probe`) → `grid.py` (pure-Python
 rect→block math: `blocks_for`, `plan_paste`, `nearest_aligned`,
 `fit_inside`, `unaligned_message`) → `assemble.py` (spec pass, compatibility,
-placement, paste, write) → `cli.py` (argparse front end, the only place that prints).
+placement, paste, write) → `cli.py` (argparse front end, the only place that prints),
+whose `--dir` discovery is fed by `naming.py` (pure-Python tile names `C_L.jpg`: column,
+row, painter order, no libjpeg).
 Only `jpeg/libjpeg.py`, `_shim.c` and `_memmgr.c` may touch libjpeg.
 
 ## Repository layout
@@ -157,10 +159,10 @@ docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           004-file-backed-coefficient-memory.md
                           005-band-parallel-assembly.md
 multidrop/
-  __init__.py  grid.py  assemble.py  parallel.py  splice.py  meminfo.py  cli.py
+  __init__.py  grid.py  assemble.py  parallel.py  splice.py  meminfo.py  naming.py  cli.py
   jpeg/  headers.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
 tests/   conftest.py  jpegbuild.py  test_headers.py  test_libjpeg.py  test_assemble.py
-         test_cli.py  test_parallel.py
+         test_cli.py  test_parallel.py  test_naming.py  test_build.py
 spike_a.py              milestone A harness: cross-check, round trip, sizes, RSS
 bench_b.py              milestone B harness: crop a corpus file, reassemble, verify
                         (takes --backing and --window)
@@ -180,13 +182,20 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   `pkg-config --modversion libjpeg` names what the build will link; without `pkg-config` the
   build falls back to a bare `-ljpeg`, so an out-of-prefix libjpeg needs `PKG_CONFIG_PATH` or
   `CFLAGS`/`LDFLAGS`.
-* Two build traps, both reported by `make probe`.  `jconfig.h` can sit in a multiarch
-  directory (`/usr/include/x86_64-linux-gnu`) that only some compilers search.  And the
-  **libjpeg ABI differs between distributions**: Debian builds the v6b API
-  (`JPEG_LIB_VERSION 62`), Ubuntu and Fedora the v7/v8 API (70 or 80).  The v6b headers hide
-  `min_DCT_h_scaled_size`, `min_DCT_v_scaled_size`, `jpeg_width`, `jpeg_height`, and hide the
+* Two build traps, both handled inside `_build.py` and printed by `make probe`
+  (= `python -m multidrop.jpeg._build --probe`, which works before cffi is installed).
+  `jconfig.h` can sit in a multiarch directory (`/usr/include/x86_64-linux-gnu`) that
+  upstream clang does not search while gcc does: `build()` hands the pkg-config
+  directories, `/usr/include`, the multiarch directory and `/usr/local/include` to cffi as
+  explicit `-I`, and when even those do not hold the header it refuses with that list, the
+  compiler's own error, and a `CPATH=` recipe.  The **libjpeg ABI differs between
+  distributions**: Debian builds the v6b API (`JPEG_LIB_VERSION 62`), Ubuntu and Fedora the
+  v7/v8 API (70 or 80).  The v6b headers hide `min_DCT_h_scaled_size`,
+  `min_DCT_v_scaled_size`, `jpeg_width`, `jpeg_height`, and hide the
   `jpeg_mem_src`/`jpeg_mem_dest` prototypes too.  Never use those unguarded: go through
   `md_min_DCT_is_flat()`, `md_set_jpeg_dims()` and the declarations at the top of `_shim.c`.
+  The probe prints `header abi` and `library abi` side by side, because a development
+  package and a runtime library of different series disagree on every struct layout.
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
 * Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
   which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and
@@ -245,7 +254,7 @@ decoded once per band — there 2 bands are *slower* than one pass.  ADR 005.
 | **A — done** | pure-Python header walker; cffi API-mode shim; `jpeg_read_coefficients` → canvas → `jpeg_write_coefficients`; ABI probe | 10 codestreams (4 corpus + gray, restart, 4:2:0, 4:4:4, progressive, arithmetic): 0 coefficient differences, `djpeg` digest equal, tables reproduced |
 | **B — done** | canvas object sized from the output raster; `md_canvas_paste` row-group windows; `grid.py` placement math; `assemble()` for N tiles with staged open/paste/close; refusal of lossless/differential/12-bit | two halves rebuild the source exactly; 32-tile 8x4 grid, 0 differing coefficients, inside the time budget; off-grid refused naming both candidates; peak = canvas + one tile (808 vs 1007 MiB) |
 | **C — done** | complete custom `jpeg_memory_mgr` (`jpeg/_memmgr.c`): coefficient virtual arrays are file-backed `mmap`s (`mkstemp` + `ftruncate` + `MAP_SHARED` + immediate `unlink`), released behind a sweep frontier with page-aligned `madvise(MADV_DONTNEED)`; `backing=`/`memory_window=` on `assemble()`; `Report.mapped_bytes`/`released_bytes` | met: 32-tile assembly of `v6m.jpg` peaks at 127 MiB against 483 MiB of canvas coefficients (library manager: 590 MiB), output byte-identical, 0 coefficient differences; halves 144 MiB vs 808 MiB |
-| **E1 — done** | CLI (`multidrop/cli.py`, argparse, the only module that prints): `info` and `assemble`; tiles from a `x,y,path` manifest (painter order, line-numbered errors, relative paths resolved against the manifest) or a `--dir` + `--grid` directory; every `assemble()` option mirrored (`--canvas`, `--backing`, `--window`, `--optimize`, `--replace`); `--json` and `--report FILE`; `[project.scripts]` entry | met: 11 CLI tests; the CLI's bytes equal the library API's on the same tiles; a refusal exits 1 naming the constraint and leaves no output file; `--replace` guards an existing output |
+| **E1 — done** | CLI (`multidrop/cli.py`, argparse, the only module that prints): `info` and `assemble`; tiles from a `x,y,path` manifest (painter order, line-numbered errors, relative paths resolved against the manifest) or a `--dir` + `--grid` directory; every `assemble()` option mirrored (`--canvas`, `--backing`, `--window`, `--optimize`, `--replace`); `--json` and `--report FILE`; `[project.scripts]` entry | met: 18 CLI tests in `tests/test_cli.py`; the CLI's bytes equal the library API's on the same tiles; a refusal exits 1 naming the constraint and leaves no output file; `--replace` guards an existing output |
 | E | process preservation for progressive/arithmetic sources (scan script), packaging (vendored libjpeg-turbo), 200 MP+ benchmark | no regression in exactness; one 200 MP panorama assembled with a bounded peak, faster than chained `jpegtran -drop` |
 | **F — done** | band-parallel assembly: `split_bands()` on whole iMCU rows, one band per process (`ProcessPoolExecutor`), `restart_interval` through the shim, `splice.py` byte surgery (patch the `SOF0` height, keep one header, one `RSTn` per seam, one global marker counter), `assemble_parallel()`, `--jobs {1,2,4}` | met: 0 differing coefficients and an identical `djpeg` frame on every 2- and 4-band run; the joined stream is one conform baseline scan (one `SOF0` at full height, `DRI`, `total_MCUs // interval - 1` cycling markers) that `jpegtran -copy none` re-encodes to the single-pass bytes and GDAL opens; v6m 3.01 s → 1.16 s at 4 bands, gopromax1 peak 83 → 45 MiB; byte equality with the single pass is **not** the contract, because a restart re-bases the DC predictor (ADR 005) |
 

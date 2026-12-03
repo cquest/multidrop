@@ -9,9 +9,12 @@ Two commands:
 
 Tile positions come from a manifest file, one ``x,y,path`` line per tile in
 painter order, or from ``--dir`` plus ``--grid`` for a regular grid of
-same-sized tiles.  A refusal exits 1 with the constraint that failed and leaves
-no output file: the library refuses before writing anything, the CLI only
-reports it.
+same-sized tiles.  In the ``--dir`` form a name of the shape ``C_L.jpg`` (column
+``C``, row ``L``) carries the position of its own tile, and the painter order is
+row first, then column; a directory whose names all lack that shape is walked in
+sorted order, row-major.  Mixing the two is refused.  A refusal exits 1 with the
+constraint that failed and leaves no output file: the library refuses before
+writing anything, the CLI only reports it.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from .grid import BAND_COUNTS, blocks_for
 from .jpeg import headers
 from .jpeg.libjpeg import BACKINGS, LibjpegError
 from .meminfo import peak_rss_kib
+from .naming import NamingError, is_tile, outside_grid, placed_tiles
 from .parallel import ParallelReport, assemble_parallel
 
 LOGGER = logging.getLogger("multidrop")
@@ -85,31 +89,43 @@ def read_manifest(path: Path) -> list[Tile]:
 
 
 def grid_tiles(directory: Path, grid: tuple[int, int]) -> list[Tile]:
-    """Tiles of a regular grid, named in row-major order.
+    """Tiles of a regular grid.
 
-    The stride comes from the first file's raster: a grid that was cut with
-    ``jpegtran -crop`` has same-sized tiles except at the right and bottom
-    edges, and those edges keep their own (smaller) raster.
+    A name of the shape ``C_L.jpg`` places its tile by itself: ``C`` is the
+    column, ``L`` the row, and the painter order is row first then column,
+    whatever the sort order of the names.  A directory whose names all lack that
+    shape keeps the old rule: the sorted names walked row-major, with ``--grid``
+    as the row length.  Mixing the two is refused, because the two rules disagree
+    about where a tile belongs.
+
+    The stride comes from the tile of column 0, row 0: a grid cut with
+    ``jpegtran -crop`` has same-sized tiles except at the right and bottom edges,
+    and those edges keep their own (smaller) raster.
     """
-    names = sorted(p for p in directory.iterdir() if p.suffix.lower() in {".jpg", ".jpeg"})
-    if not names:
+    paths = sorted(p for p in directory.iterdir() if is_tile(p))
+    if not paths:
         raise CliError(f"{directory}: no .jpg tiles to read")
     columns, rows = grid
-    first = headers.parse(names[0].read_bytes())
-    tiles: list[Tile] = []
-    for index, name in enumerate(names):
-        row, column = divmod(index, columns)
-        if row >= rows:
-            raise CliError(f"{directory}: {len(names)} tiles do not fit a {columns}x{rows} grid")
-        tiles.append(
-            Tile(
-                column * first.width,
-                row * first.height,
-                name.read_bytes(),
-                name.name,
-            )
+    try:
+        placed = placed_tiles(paths)
+    except NamingError as error:
+        raise CliError(f"{directory}: {error}") from error
+    if placed is None:
+        cells = [(path, index % columns, index // columns) for index, path in enumerate(paths)]
+    else:
+        cells = [(item.path, item.column, item.row) for item in placed]
+    loose = outside_grid(((column, row) for _, column, row in cells), columns, rows)
+    if loose:
+        raise CliError(
+            f"{directory}: {len(loose)} tile(s) fall outside a {columns}x{rows} grid, the first "
+            f"at column {loose[0][0]}, row {loose[0][1]}"
         )
-    return tiles
+    anchor = next((path for path, column, row in cells if (column, row) == (0, 0)), cells[0][0])
+    stride = headers.parse(anchor.read_bytes())
+    return [
+        Tile(column * stride.width, row * stride.height, path.read_bytes(), path.name)
+        for path, column, row in cells
+    ]
 
 
 def describe_codestream(data: bytes, grid: tuple[int, int] | None) -> dict:
@@ -155,7 +171,10 @@ def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--dir",
         type=Path,
-        help="directory of tiles for a regular grid, named in row-major order",
+        help=(
+            "directory of tiles for a regular grid; a name C_L.jpg carries its "
+            "column and row, other names are taken in sorted order, row-major"
+        ),
     )
     parser.add_argument(
         "--grid",
