@@ -14,6 +14,9 @@ in libjpeg: geometry, compatibility and placement are all decidable there, which
  keeps the library objects to a minimum.  Tiles are then opened one at a time and
 released as soon as they are pasted, so resident memory is one canvas plus one
 tile, not one of each tile at once.
+
+The coefficient write path emits no metadata of its own, so the APP and COM
+segments are carried separately, from the first tile: see `jpeg/metadata.py`.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from .grid import (
     unaligned_message,
 )
 from .jpeg import headers
+from .jpeg import metadata as meta
 from .jpeg.libjpeg import BACKINGS, Canvas, CoefficientSource
 
 LOGGER = logging.getLogger("multidrop")
@@ -106,6 +110,9 @@ class Report:
     output_bytes: int = 0
     mapped_bytes: int = 0
     released_bytes: int = 0
+    metadata_policy: str = meta.DEFAULT_POLICY
+    metadata_bytes: int = 0
+    metadata_kinds: tuple[str, ...] = ()
 
 
 def read_spec(tile: Tile) -> TileSpec:
@@ -208,6 +215,33 @@ def _check_block_grid(source: CoefficientSource, spec: TileSpec) -> None:
             )
 
 
+def _crosscheck_exif_raster(
+    carried: Sequence[meta.Segment], width: int, height: int, name: str
+) -> None:
+    """Warn when the Exif block of the first tile declares another raster.
+
+    A metadata block copied onto a canvas of a different size describes a picture
+    that is not this file.  That is what a resized multi-crop looks like: the
+    tiles still carry the camera's dimensions, the canvas has the resized ones.
+    The extent is not changed by it — a warning keeps the accident in the log.
+    """
+    for segment in carried:
+        if segment.kind != meta.KIND_EXIF:
+            continue
+        declared = meta.declared_raster(segment.payload)
+        if declared is not None and declared != (width, height):
+            LOGGER.warning(
+                "%s declares %dx%d in its Exif block, the canvas is %dx%d: "
+                "the metadata describes a different raster",
+                name,
+                declared[0],
+                declared[1],
+                width,
+                height,
+            )
+        return
+
+
 def assemble(
     tiles: Iterable[Tile],
     *,
@@ -219,6 +253,7 @@ def assemble(
     memory_window: int | None = None,
     restart_interval: int = 0,
     clip_overhang: bool = False,
+    metadata: str = meta.DEFAULT_POLICY,
 ) -> tuple[bytes, Report]:
     """Return the assembled codestream and a report of what was placed.
 
@@ -231,6 +266,11 @@ def assemble(
     bands be joined into one conform scan.  ``clip_overhang`` lets a tile cross
     the canvas's top or bottom edge and truncates it there — a band boundary is
     always a whole iMCU row, so no block is ever cut.
+
+    ``metadata`` is the policy for the APP and COM segments of the **first** tile,
+    which are the only metadata the output carries: ``"exif-xmp"`` keeps the Exif
+    and XMP blocks, ``"all"`` keeps every APP and COM segment that tile has,
+    ``"none"`` keeps none.  Payloads are copied verbatim, never merged.
     """
     if not 0 <= restart_interval <= MAX_RESTART_INTERVAL:
         raise PlacementError(
@@ -239,6 +279,10 @@ def assemble(
         )
     if backing not in BACKINGS:
         raise PlacementError(f"backing must be one of {sorted(BACKINGS)}, got {backing!r}")
+    try:
+        meta.check_policy(metadata)
+    except meta.MetadataError as exc:
+        raise PlacementError(str(exc)) from exc
     if memory_window is not None and memory_window <= 0:
         raise PlacementError(f"memory_window must be positive, got {memory_window}")
     if background != "zero":
@@ -293,6 +337,15 @@ def assemble(
     # one tile per input piled up.  The encoder needs a live codestream for its
     # tables, so the first tile is read once more when the canvas is written.
     first_data = tile_list[0].data
+    carried = meta.select(meta.read(first_data), metadata)
+    report.metadata_policy = metadata
+    report.metadata_bytes = sum(segment.size for segment in carried)
+    report.metadata_kinds = tuple(segment.kind for segment in carried)
+    _crosscheck_exif_raster(carried, width, height, specs[0].name)
+    if carried:
+        LOGGER.info(
+            "carrying %s from tile %s onto the output", meta.describe(carried), specs[0].name
+        )
     with CoefficientSource(
         first_data, specs[0].name, max_mem=max_mem, backing=backing, window_bytes=memory_window
     ) as opener:
@@ -349,6 +402,10 @@ def assemble(
                 optimize_coding=optimize_coding,
                 restart_interval=restart_interval,
             )
+        # Metadata goes on last, in front of the tables libjpeg wrote: it is not
+        # part of the coefficient copy, and keeping it out of the encode keeps the
+        # band heads of `--jobs` comparable (see `splice._heads_agree`).
+        out = meta.insert(out, carried)
     finally:
         surface.close()
 
@@ -367,13 +424,19 @@ def copy_codestream(
     max_mem: int | None = DEFAULT_MAX_MEM,
     backing: str = DEFAULT_BACKING,
     memory_window: int | None = None,
+    metadata: str = meta.DEFAULT_POLICY,
 ) -> bytes:
-    """One tile, one canvas: the single-source round trip the harness measures."""
+    """One tile, one canvas: the single-source round trip the harness measures.
+
+    Under the default policy the source's Exif and XMP come back out of the copy,
+    which is the difference between "the same pixels" and "the same file".
+    """
     out, _ = assemble(
         [Tile(0, 0, data, "source")],
         optimize_coding=optimize_coding,
         max_mem=max_mem,
         backing=backing,
         memory_window=memory_window,
+        metadata=metadata,
     )
     return out

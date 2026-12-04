@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import subprocess
 
+import jpegbuild
 import numpy
 import pytest
 from conftest import have_tools
@@ -29,6 +30,7 @@ from multidrop.grid import (
     split_bands,
 )
 from multidrop.jpeg import headers, libjpeg
+from multidrop.jpeg import metadata as meta
 from multidrop.parallel import _assemble_band, _Job, assemble_parallel
 from multidrop.splice import band_parts, splice
 
@@ -54,10 +56,22 @@ def round_up(value: int, quantum: int) -> int:
     return ceil_div(value, quantum) * quantum
 
 
-def crop(path, width: int, height: int, x: int, y: int) -> bytes:
-    """An aligned, metadata-free crop: the block copy the assembler must undo."""
+def crop(path, width: int, height: int, x: int, y: int, *, keep_metadata: bool = False) -> bytes:
+    """An aligned crop: the block copy the assembler must undo.
+
+    ``keep_metadata`` switches to ``jpegtran -copy all``, which keeps the source's Exif
+    and XMP segments on that window; the band splicer must never see them (its heads have
+    to stay byte-identical), so only the parent adds metadata, once.
+    """
     done = subprocess.run(
-        ["jpegtran", "-crop", f"{width}x{height}+{x}+{y}", "-copy", "none", str(path)],
+        [
+            "jpegtran",
+            "-crop",
+            f"{width}x{height}+{x}+{y}",
+            "-copy",
+            "all" if keep_metadata else "none",
+            str(path),
+        ],
         capture_output=True,
         check=True,
     )
@@ -261,6 +275,46 @@ def test_two_bands_rebuild_the_source_exactly(fixtures, name: str) -> None:
     assert report.canvas == (image.width, image.height)
     assert_exact(source, out)
     assert_one_conform_scan(out, report, image.width, image.height)
+
+
+@needs_tools
+def test_the_joined_output_carries_the_first_tile_s_metadata_once(fixtures) -> None:
+    """The bands never see the segments, the parent tags the joined stream once.
+
+    ``splice`` keeps band 0's head and requires the other heads to be byte-identical,
+    so a band carrying Exif would make the join impossible: the metadata is read from
+    the first tile by the parent and inserted after the splice.
+    """
+    path = fixtures["444.jpg"]
+    source = path.read_bytes()
+    image = headers.parse(source)
+    tiles = band_tiles(path, 2, image)
+    tags = (
+        meta.Segment(meta.KIND_EXIF, 0xE1, jpegbuild.exif_app1(image.width, image.height)[4:]),
+        meta.Segment(meta.KIND_XMP, 0xE1, jpegbuild.xmp_app1()[4:]),
+    )
+    first = tiles[0]
+    tiles[0] = Tile(first.x, first.y, meta.insert(first.data, tags), first.name)
+
+    out, report = assemble_parallel(tiles, jobs=2)
+
+    assert report.metadata_policy == "exif-xmp"
+    assert report.metadata_kinds == ("exif", "xmp")
+    assert report.metadata_bytes == sum(segment.size for segment in tags)
+    carried = [(s.kind, s.payload) for s in meta.read(out) if s.kind != meta.KIND_JFIF]
+    assert carried == [(s.kind, s.payload) for s in tags], "one copy, in the source order"
+    assert_exact(source, out)
+    assert_one_conform_scan(out, report, image.width, image.height)
+
+    bare, bare_report = assemble_parallel(tiles, jobs=2, metadata="none")
+    assert bare_report.metadata_bytes == 0 and bare_report.metadata_kinds == ()
+    assert meta.KIND_EXIF not in {s.kind for s in meta.read(bare)}
+
+
+def test_an_unknown_metadata_policy_is_refused_before_the_workers_start(fixtures) -> None:
+    """Same guard as ``--optimize``: nothing is spawned, nothing is parsed."""
+    with pytest.raises(PlacementError, match="exif-xmp all none"):
+        assemble_parallel([Tile(0, 0, b"not a jpeg", "t")], jobs=2, metadata="everything")
 
 
 @pytest.mark.parametrize("backing", ["library", "file"])

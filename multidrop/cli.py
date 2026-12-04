@@ -31,6 +31,7 @@ from pathlib import Path
 from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble
 from .grid import BAND_COUNTS, blocks_for
 from .jpeg import headers
+from .jpeg import metadata as meta
 from .jpeg.libjpeg import BACKINGS, LibjpegError
 from .meminfo import peak_rss_kib
 from .naming import NamingError, is_tile, outside_grid, placed_tiles
@@ -145,6 +146,12 @@ def describe_codestream(data: bytes, grid: tuple[int, int] | None) -> dict:
     )
     report["coefficient_samples"] = blocks
     report["coefficient_bytes"] = blocks * 2
+    segments = meta.read(data)
+    report["metadata"] = [
+        {"kind": segment.kind, "marker": f"0x{segment.marker:02X}", "bytes": len(segment.payload)}
+        for segment in segments
+    ]
+    report["metadata_bytes"] = sum(segment.size for segment in segments)
     if grid is not None:
         tile_w = -(-image.width // grid[0])
         tile_h = -(-image.height // grid[1])
@@ -211,6 +218,17 @@ def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
         help="collect Huffman tables from the data instead of the standard tables",
     )
     parser.add_argument(
+        "--metadata",
+        choices=meta.POLICIES,
+        default=meta.DEFAULT_POLICY,
+        metavar="POLICY",
+        help=(
+            "APP and COM segments to carry onto the output, taken from the first tile: "
+            "'exif-xmp' keeps the Exif and XMP blocks (the default), 'all' keeps every "
+            "APP and COM segment that tile has, 'none' writes a bare codestream"
+        ),
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         choices=BAND_COUNTS,
@@ -247,6 +265,11 @@ def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) ->
         ],
         "source_bytes": report.source_bytes,
         "output_bytes": len(out),
+        "metadata": {
+            "policy": report.metadata_policy,
+            "bytes": report.metadata_bytes,
+            "kinds": list(report.metadata_kinds),
+        },
         "mapped_bytes": report.mapped_bytes,
         "released_bytes": report.released_bytes,
         "peak_rss_kib": peak_kib,
@@ -282,6 +305,11 @@ def _parallel_payload(
         ],
         "source_bytes": run.source_bytes,
         "output_bytes": len(out),
+        "metadata": {
+            "policy": run.metadata_policy,
+            "bytes": run.metadata_bytes,
+            "kinds": list(run.metadata_kinds),
+        },
         "mapped_bytes": sum(band.mapped_bytes for band in run.bands),
         "released_bytes": sum(band.released_bytes for band in run.bands),
         "peak_rss_kib": peak_kib,
@@ -310,6 +338,8 @@ def command_info(args: argparse.Namespace) -> int:
         f"  one canvas of coefficients: {report['coefficient_bytes'] / 1048576:.0f} MiB "
         f"({report['coefficient_samples']} samples)"
     )
+    listed = ", ".join(f"{item['kind']} {item['bytes']} B" for item in report["metadata"])
+    print(f"  metadata: {listed or 'none'}, {report['metadata_bytes']} B with segment headers")
     if args.grid is not None:
         print(
             f"  grid {args.grid[0]}x{args.grid[1]} -> tiles {report['tile'][0]}x{report['tile'][1]}"
@@ -347,6 +377,7 @@ def command_assemble(args: argparse.Namespace) -> int:
             optimize_coding=args.optimize,
             backing=args.backing,
             memory_window=window,
+            metadata=args.metadata,
         )
         payload = _report_payload(tiles, out, report, peak_rss_kib())
     else:
@@ -356,6 +387,7 @@ def command_assemble(args: argparse.Namespace) -> int:
             canvas=args.canvas,
             backing=args.backing,
             memory_window=window,
+            metadata=args.metadata,
         )
         payload = _parallel_payload(tiles, out, run, peak_rss_kib())
     payload["seconds"] = round(time.perf_counter() - started, 3)
@@ -376,6 +408,12 @@ def command_assemble(args: argparse.Namespace) -> int:
         f"(tiles {'+' if payload['output_bytes'] > payload['source_bytes'] else ''}"
         f"{100 * payload['output_bytes'] / payload['source_bytes'] - 100:.2f} %)"
     )
+    metadata = payload["metadata"]
+    if metadata["bytes"]:
+        print(
+            f"  metadata {metadata['policy']}: {'+'.join(metadata['kinds'])} "
+            f"({metadata['bytes']} B) taken from the first tile"
+        )
     if payload["jobs"] > 1:
         print(
             f"  {payload['jobs']} bands joined by restart markers: interval "

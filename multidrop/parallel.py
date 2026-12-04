@@ -30,6 +30,7 @@ from .assemble import (
     DEFAULT_MAX_MEM,
     Tile,
     _canvas_size,
+    _crosscheck_exif_raster,
     assemble,
     check_compatible,
     read_spec,
@@ -42,6 +43,7 @@ from .grid import (
     pick_restart_interval,
     split_bands,
 )
+from .jpeg import metadata as meta
 from .meminfo import peak_rss_kib
 from .splice import splice
 
@@ -80,6 +82,9 @@ class ParallelReport:
     peak_kib: int
     output_bytes: int
     source_bytes: int
+    metadata_policy: str = meta.DEFAULT_POLICY
+    metadata_bytes: int = 0
+    metadata_kinds: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +112,11 @@ def _assemble_band(job: _Job) -> tuple[bytes, BandReport]:
         max_mem=job.max_mem,
         restart_interval=job.restart_interval,
         clip_overhang=True,
+        # A band carries no metadata of its own: `splice` keeps band 0's head and
+        # requires every other band's head to match it byte for byte, and the
+        # first tile of each band has its own segments.  The parent puts the
+        # chosen ones on the joined codestream, once.
+        metadata="none",
     )
     elapsed = time.perf_counter() - started
     band_report = BandReport(
@@ -158,6 +168,7 @@ def assemble_parallel(
     max_mem: int | None = DEFAULT_MAX_MEM,
     backing: str = DEFAULT_BACKING,
     memory_window: int | None = None,
+    metadata: str = meta.DEFAULT_POLICY,
 ) -> tuple[bytes, ParallelReport]:
     """Assemble in ``jobs`` bands and join them into one codestream.
 
@@ -165,12 +176,20 @@ def assemble_parallel(
     byte, and is what the default stays on.  ``optimize_coding`` is refused
     here by the caller, not silently ignored: each band would optimize its own
     Huffman tables and one scan can only carry one set.
+
+    ``metadata`` follows the same policy as the single pass, and it is applied to
+    the joined codestream: the segments are taken from the first tile of the whole
+    set and inserted once, after the splice, never inside a band.
     """
     if optimize_coding:
         raise PlacementError(
             "optimize_coding builds Huffman tables per band, and a spliced scan "
             "has one table set; assemble in one pass to optimize"
         )
+    try:
+        meta.check_policy(metadata)
+    except meta.MetadataError as exc:
+        raise PlacementError(str(exc)) from exc
     if jobs == 1:
         started = time.perf_counter()
         out, report = assemble(
@@ -179,6 +198,7 @@ def assemble_parallel(
             backing=backing,
             memory_window=memory_window,
             max_mem=max_mem,
+            metadata=metadata,
         )
         band = BandReport(
             index=0,
@@ -205,6 +225,9 @@ def assemble_parallel(
             peak_kib=band.peak_kib,
             output_bytes=len(out),
             source_bytes=report.source_bytes,
+            metadata_policy=report.metadata_policy,
+            metadata_bytes=report.metadata_bytes,
+            metadata_kinds=report.metadata_kinds,
         )
 
     tile_list = list(tiles)
@@ -219,6 +242,18 @@ def assemble_parallel(
         for tile, spec in zip(tile_list, specs, strict=True)
     ]
     width, height = _canvas_size(canvas, rects)
+
+    # The metadata decision belongs to the parent: the workers assemble their bands
+    # with no APP segment at all, so the heads splice cleanly and the output carries
+    # one copy, from the first tile in painter order.
+    carried = meta.select(meta.read(tile_list[0].data), metadata)
+    _crosscheck_exif_raster(carried, width, height, specs[0].name)
+    if carried:
+        LOGGER.info(
+            "carrying %s from tile %s onto the joined output",
+            meta.describe(carried),
+            specs[0].name,
+        )
 
     bands = split_bands(height, mcu[1], jobs)
     interval = pick_restart_interval(width, mcu[0], bands)
@@ -263,6 +298,7 @@ def assemble_parallel(
         restart_interval=interval,
         total_mcus=mcus,
     )
+    out = meta.insert(out, carried)
     markers = mcus // interval - 1
     LOGGER.info(
         "joined %d bands: interval %d MCUs, %d restart markers, %d -> %d bytes",
@@ -284,4 +320,7 @@ def assemble_parallel(
         peak_kib=max(report.peak_kib for _, report in results),
         output_bytes=len(out),
         source_bytes=sum(len(tile.data) for tile in tile_list),
+        metadata_policy=metadata,
+        metadata_bytes=sum(segment.size for segment in carried),
+        metadata_kinds=tuple(segment.kind for segment in carried),
     )

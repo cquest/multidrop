@@ -118,3 +118,62 @@ def restart_entropy(count: int, chunk: bytes = b"\x00\x00") -> bytes:
         out += b"\xff" + bytes([0xD0 + (index % 8)])
         out += chunk
     return bytes(out)
+
+
+# ------------------------------------------------------------------ metadata segments
+
+EXIF_SIGNATURE = b"Exif\x00\x00"
+XMP_SIGNATURE = b"http://ns.adobe.com/xap/1.0/\x00"
+
+# TIFF types of a count-1 dimension: SHORT, LONG and the signed long one real file
+# (qoocam3u.jpg) writes.
+SHORT, LONG, SLONG = 3, 4, 9
+
+
+def tiff_ifd(
+    entries: Sequence[tuple[int, int, int]], *, order: str = "little", next_offset: int = 0
+) -> bytes:
+    """One TIFF IFD: the count, then 12-byte entries with an inline count-1 value.
+
+    ``entries`` is ``(tag, type, value)``; every value here is one number, so it fits
+    in the four value bytes and no offset indirection is needed.
+    """
+    out = bytearray(len(entries).to_bytes(2, order))
+    for tag, kind, value in entries:
+        raw = value.to_bytes(2 if kind == SHORT else 4, order)
+        out += tag.to_bytes(2, order) + kind.to_bytes(2, order) + (1).to_bytes(4, order)
+        out += raw + b"\x00" * (4 - len(raw))
+    return bytes(out + next_offset.to_bytes(4, order))
+
+
+def exif_app1(
+    width: int,
+    height: int,
+    *,
+    order: str = "little",
+    where: str = "sub",
+    kind: int = SHORT,
+) -> bytes:
+    """An APP1 Exif block that declares one raster.
+
+    ``where`` picks the IFD that carries the numbers: ``"sub"`` puts PixelXDimension
+    and PixelYDimension in the Exif sub-IFD, which is what cameras do, ``"ifd0"`` puts
+    ImageWidth and ImageHeight in the first IFD, which is what some encoders do.
+    """
+    header = (b"II" if order == "little" else b"MM") + (42).to_bytes(2, order)
+    header += (8).to_bytes(4, order)
+    if where == "sub":
+        # One IFD0 entry is 12 bytes, with the count and the next-IFD offset the
+        # sub-IFD starts 18 bytes past its own offset.
+        ifd0 = tiff_ifd([(0x8769, LONG, 8 + 18)], order=order)
+        block = (
+            header + ifd0 + tiff_ifd([(0xA002, kind, width), (0xA003, kind, height)], order=order)
+        )
+    else:
+        block = header + tiff_ifd([(0x0100, kind, width), (0x0101, kind, height)], order=order)
+    return segment(0xE1, EXIF_SIGNATURE + block)
+
+
+def xmp_app1(packet: bytes = b"<x:xmpmeta>stub</x:xmpmeta>") -> bytes:
+    """An APP1 XMP packet: the signature, then the packet, opaque as always."""
+    return segment(0xE1, XMP_SIGNATURE + packet)

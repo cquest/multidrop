@@ -60,6 +60,15 @@ Standalone library
   are accepted; different tables refused — copying across tables *is* requantization,
   measured max |Δ| 9). Also verified: libjpeg's block grid is not smaller than what the
   tile's own headers claim (`_check_block_grid`), which catches truncated streams.
+* **Metadata is carried, never written** (`jpeg/metadata.py`, pure Python): the
+  coefficient path emits no `APPn`/`COM` of its own, so the Exif and XMP blocks of the
+  **first tile** in painter order are re-emitted verbatim, right after `SOI`.  Policies
+  `exif-xmp` (default), `all`, `none`; they never copy the tile's JFIF `APP0`, because
+  `jpeg_write_coefficients` emits its own (and its own `APP14` Adobe when the tile
+  carries the Adobe transform).  Insertion happens outside the entropy write, so the
+  scan bytes do not change, and in the band-parallel path the bands stay metadata-free
+  — `splice` demands byte-identical heads — while the parent tags the joined stream
+  once.  ADR 006.
 
 ## Input support matrix
 * Accepted: baseline sequential (SOF0), 8-bit, 1 or 3 components, gray/4:4:4/4:2:2/
@@ -81,6 +90,12 @@ Standalone library
   `scan_start`, `codestream`, `restart_entropy`) — that is how the lossless,
   differential and 12-bit refusals are tested. `spike_a.py` also generates fixtures with
   `cjpeg`/`jpegtran` into `/tmp/opencode/multidrop-fixtures`.
+* The crop helpers of `tests/test_assemble.py` and `tests/test_parallel.py` cut with
+  `jpegtran -copy none` by default and take `keep_metadata=True` on the tile that has to
+  carry the Exif and XMP blocks: plain `jpegtran -crop` drops them, so a metadata test must
+  ask for them explicitly.  Measured on a 2880x2880 window of `gopromax1.JPG`: `-copy all`
+  1 908 347 B (keeps `APP0`, XMP 1733 B, Exif 61 027 B, `APP2` ICC, `APP6`, `COM`), default
+  1 844 233 B (`APP0` + `COM` only), `-copy icc` 1 844 267 B, `-copy none` 1 844 087 B.
 * Builder traps already paid for: a marker is `0xFF` + code; the segment length field
   counts itself; entropy data may legitimately contain RSTn, `0xFF00` fills and `0xFF`
   padding.
@@ -132,6 +147,7 @@ out, report = assemble(
     memory_window=None,  # resident rows to keep when backing is file-backed
     restart_interval=0,  # MCUs per reset; 0 lets assemble() choose it for several jobs
     clip_overhang=False,  # let a band cut a tile that straddles its edge
+    metadata="exif-xmp",  # "exif-xmp" | "all" | "none": APP/COM of the first tile
 )
 ```
 `assemble_parallel(tiles, jobs=2|4, ...)` is the band-parallel path: it cuts the canvas into
@@ -139,8 +155,9 @@ out, report = assemble(
 scan with restart markers; it returns a `ParallelReport` with `restart_interval`, `mcus`,
 `markers` and per-band `seconds`, `peak_rss_kib`, `crossed`.  ADR 005.
 `Report` carries `canvas`, `mcu`, `placements`, `overlaps`, `source_bytes`,
-`output_bytes`, and for a file-backed run `mapped_bytes`/`released_bytes` from the memory
-manager. Layers: `jpeg/headers.py` (pure Python) → `jpeg/libjpeg.py`
+`output_bytes`, `metadata_policy`/`metadata_bytes`/`metadata_kinds`, and for a file-backed
+run `mapped_bytes`/`released_bytes` from the memory manager. Layers: `jpeg/headers.py` and
+`jpeg/metadata.py` (pure Python) → `jpeg/libjpeg.py`
 (`CoefficientSource`, `Canvas`, `LibjpegError`, `abi_probe`) → `grid.py` (pure-Python
 rect→block math: `blocks_for`, `plan_paste`, `nearest_aligned`,
 `fit_inside`, `unaligned_message`) → `assemble.py` (spec pass, compatibility,
@@ -162,11 +179,12 @@ docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           003-placement-policies.md
                           004-file-backed-coefficient-memory.md
                           005-band-parallel-assembly.md
+                          006-metadata-from-the-first-tile.md
 multidrop/
   __init__.py  grid.py  assemble.py  parallel.py  splice.py  meminfo.py  naming.py  cli.py
-  jpeg/  headers.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
+  jpeg/  headers.py  metadata.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
 tests/   conftest.py  jpegbuild.py  test_headers.py  test_libjpeg.py  test_assemble.py
-         test_cli.py  test_parallel.py  test_naming.py  test_build.py
+         test_cli.py  test_metadata.py  test_parallel.py  test_naming.py  test_build.py
 spike_a.py              milestone A harness: cross-check, round trip, sizes, RSS
 bench_b.py              milestone B harness: crop a corpus file, reassemble, verify
                         (takes --backing and --window)
@@ -203,9 +221,9 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
 * Coverage: `make coverage` (`pytest --cov`; configuration in `pyproject.toml`, branch
   coverage of `multidrop/` only — the coefficient copy itself is C, measured by the corpus
-  round trips, not by coverage.py).  Baseline measured: **84.7 %** over 141 tests; the first
-  run is what surfaced the dead `grid.uncovered()` helper, whose removal accounts for two of
-  the points.
+  round trips, not by coverage.py).  Baseline measured: **86.2 %** over 170 tests (the first
+  such run surfaced the dead `grid.uncovered()` helper, whose removal accounts for two of the
+  points).
   `parallel = true` only keeps data files apart: coverage.py cannot follow the forked band
   workers, and its `concurrency = ["multiprocessing"]` option is unusable here because the
   patch re-imports numpy in the parent (`cannot load module more than once per process`), so
@@ -216,13 +234,15 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   artifact, no external coverage service, floor `--cov-fail-under=80`; and a `debian:trixie`
   container job on the **v6b ABI** (`libjpeg62-turbo-dev`), which is the only runtime check of
   the compatibility layer at the top of `_shim.c` (until that job has run, treat the layer as
-  compile-checked only).  The corpus is not in the repository, so CI seeds its fixtures with
-  `spike_a.seed_image()` — a gradient with one hard edge, encoded at the corpus raster size —
-  and the 14 corpus-dependent tests skip: measured **118 passed, 14 skipped, 84.2 %** in 10 s.
+  compile-checked only).  The corpus **is** committed (`test_data/`, four panoramas, 48 MB),
+  so every job runs the full suite: measured **170 passed, 86.2 %** in 100 s.  When no
+  panorama is present the suite seeds its fixtures with `spike_a.seed_image()` — a gradient
+  with one hard edge, encoded at the corpus raster size — and the 18 corpus-dependent tests
+  skip: measured **143 passed, 18 skipped, 85.7 %** in 15 s, the configuration
+  `MULTIDROP_CORPUS=/nonexistent` reproduces.
   `paths.corpus_dir()` (root module, shared by the suite, `spike_a.py` and the benches) resolves
   the corpus: `MULTIDROP_CORPUS`, then `test_data/` in the repository, then the maintainer's
-  external copy; `MULTIDROP_FIXTURES` relocates the generated fixtures.  Committing `test_data/`
-  would make the CI jobs run the corpus tests too.
+  external copy; `MULTIDROP_FIXTURES` relocates the generated fixtures.
 * Rebuild the shim after editing `_shim.c` **or `_memmgr.c`** (the shim `#include`s the latter,
   which cffi does not track): `make rebuild`, or by hand delete `multidrop/jpeg/_jpegshim.c` and
   `_jpegshim*.so`, then `.venv/bin/python -m multidrop.jpeg._build`. A silent build
@@ -244,23 +264,6 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   the header walker independent of libjpeg too.
 
 ## Measured results so far
-Milestone B, 32 tiles (8x4) per file, one process per file:
-
-| file | tile | crop (jpegtran) | assemble | peak RSS | coefdiff | bytes |
-|---|---|---|---|---|---|---|
-| `gopromax1.JPG` | 720x720 | 3.36 s | **0.27 s** | 109 MiB | 0 | 3588220 → 3853600 |
-| `qoocam3u.jpg` | 1744x1744 | 15.5 s | **0.93 s** | 406 MiB | 0 | 17911562 → 18030627 |
-| `v6m.jpg` | 1632x1632 | 19.2 s | **1.37 s** | 605 MiB | 0 | 15099035 → 15094946 |
-
-Budget was ≤ 1.5 s on `qoocam3u.jpg`; the reference recipe of 31 chained `jpegtran
--drop` passes takes 10.1 s there.  Payload sizes land within 0.7 % of the source.
-`gopromax1.JPG` is the exception (+7.4 %) and the cause is measured and external: that file
-is coded with optimized Huffman tables (DHT payloads 28/132/28/99 B), `jpegtran -crop`
-re-emits the standard Annex-K tables (29/179/29/179 B) in every window, and its own full
-transcode is 3853600 B — exactly the size we produce from those tiles.  The assembler
-reproduces the *tiles'* tables byte for byte, as promised.  Asking for table optimization
-removes the effect: `multidrop assemble --optimize` on the same 32 tiles gives 3523892 B,
-1.8 % below the source, with 0 coefficients differing.
 
 Milestone F, the same 8x4 grids through `multidrop assemble --jobs`, same tiles
 (`--reuse`), `--backing file --window 8`, one process per band.  `wall` is the CLI
@@ -318,6 +321,10 @@ ADR 005.
   zero coefficients, never to leftover data.
 * Memory tests: the cap failure is asserted, and a clean-process peak proves the
   canvas + one tile model.
+* Metadata tests: the Exif and XMP blocks of the first tile are on the output verbatim,
+  once, before the tables; `all` reproduces that tile's `APPn`/`COM` list; `none` leaves
+  only the encoder's own boilerplate; the scan bytes are unchanged by carrying them; the
+  band-parallel path inserts once, after the join.
 * Every refusal names the constraint and what to change; nothing is written on a
   refusal.
 

@@ -15,6 +15,7 @@ from conftest import PROJECT_ROOT, have_tools
 import multidrop
 from multidrop import cli
 from multidrop.jpeg import headers
+from multidrop.jpeg import metadata as meta
 
 try:
     from multidrop.jpeg import libjpeg
@@ -41,6 +42,24 @@ def tiny_codestream() -> bytes:
         jpegbuild.huff_table(),
         jpegbuild.scan_start([1]),
     )
+
+
+def tagged_tiny_codestream() -> bytes:
+    """The same 16x16 frame with the segments a camera puts in front of the tables."""
+    return jpegbuild.codestream(
+        jpegbuild.segment(0xE0, b"JFIF\x00\x01\x02\x01\x00H\x00H\x00\x00"),
+        jpegbuild.exif_app1(16, 16),
+        jpegbuild.xmp_app1(),
+        jpegbuild.quant_table([1] * 64),
+        jpegbuild.frame(0xC0, width=16, height=16, specs=[(1, 1, 1, 0)]),
+        jpegbuild.huff_table(),
+        jpegbuild.scan_start([1]),
+    )
+
+
+def without_jfif(data: bytes) -> list[tuple[str, bytes]]:
+    """The carried segments of a codestream, its own JFIF boilerplate left out."""
+    return [(s.kind, s.payload) for s in meta.read(data) if s.kind != meta.KIND_JFIF]
 
 
 @pytest.fixture
@@ -353,10 +372,122 @@ def test_a_multi_job_run_reports_its_bands(tmp_path, capsys, fixtures):
     assert payload["jobs"] == 2
     assert payload["canvas"] == [5760, 2880]
     assert payload["restart_interval"] > 0
+    assert payload["metadata"] == {"policy": "exif-xmp", "bytes": 0, "kinds": []}, (
+        "the joined stream reports its metadata even when the tiles carry none"
+    )
     assert payload["markers"] == payload["mcus"] // payload["restart_interval"] - 1 > 0
     assert [band["rows"] for band in payload["bands"]] == [[0, 1440], [1440, 2880]]
     assert [band["tiles"] for band in payload["bands"]] == [1, 2]
     assert out.read_bytes()[:2] == b"\xff\xd8"
+
+
+def test_info_lists_the_metadata_segments(tmp_path, capsys):
+    """``info`` shows what a conversion would carry, before converting anything."""
+    path = tmp_path / "tagged.jpg"
+    path.write_bytes(tagged_tiny_codestream())
+
+    assert cli.main(["info", str(path)]) == 0
+    printed = capsys.readouterr().out
+    assert "metadata: jfif" in printed
+    assert "exif" in printed and "xmp" in printed
+
+    assert cli.main(["info", "--json", str(path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["kind"] for item in payload["metadata"]] == ["jfif", "exif", "xmp"]
+    assert [item["marker"] for item in payload["metadata"]] == ["0xE0", "0xE1", "0xE1"]
+    assert payload["metadata_bytes"] == sum(item["bytes"] + 4 for item in payload["metadata"])
+
+    plain = tmp_path / "plain.jpg"
+    plain.write_bytes(tiny_codestream())
+    assert cli.main(["info", str(plain)]) == 0
+    assert "metadata: none, 0 B" in capsys.readouterr().out
+
+
+@pytestmark_shim
+def test_the_default_run_carries_the_first_tile_s_metadata(tmp_path, capsys):
+    """Only the first tile speaks, and the tags are not merged with anything."""
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    (tiles / "0_0.jpg").write_bytes(tagged_tiny_codestream())
+    (tiles / "1_0.jpg").write_bytes(tiny_codestream())
+    out = tmp_path / "out.jpg"
+    report = tmp_path / "report.json"
+
+    code = cli.main(
+        [
+            "assemble",
+            str(out),
+            "--dir",
+            str(tiles),
+            "--grid",
+            "2x1",
+            "--report",
+            str(report),
+        ]
+    )
+    assert code == 0, capsys.readouterr().err
+    assert "metadata exif-xmp: exif+xmp" in capsys.readouterr().out
+
+    want = without_jfif(tagged_tiny_codestream())
+    assert want[0][0] == "exif" and want[1][0] == "xmp"
+    payload = json.loads(report.read_text())
+    assert payload["metadata"] == {
+        "policy": "exif-xmp",
+        "bytes": sum(len(payload_bytes) + 4 for _, payload_bytes in want),
+        "kinds": ["exif", "xmp"],
+    }
+    assert without_jfif(out.read_bytes()) == want
+
+
+@pytestmark_shim
+def test_the_none_policy_writes_a_codestream_without_them(tmp_path, capsys):
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    (tiles / "0_0.jpg").write_bytes(tagged_tiny_codestream())
+    (tiles / "1_0.jpg").write_bytes(tiny_codestream())
+    out = tmp_path / "out.jpg"
+
+    code = cli.main(
+        [
+            "assemble",
+            str(out),
+            "--dir",
+            str(tiles),
+            "--grid",
+            "2x1",
+            "--metadata",
+            "none",
+            "--json",
+        ]
+    )
+    assert code == 0, capsys.readouterr().err
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["metadata"] == {"policy": "none", "bytes": 0, "kinds": []}
+    kinds = [s.kind for s in meta.read(out.read_bytes())]
+    assert kinds == [meta.KIND_JFIF], "the encoder's own boilerplate, and nothing else"
+
+
+def test_a_metadata_policy_outside_the_list_is_a_usage_error(tmp_path, capsys, tiny):
+    manifest = tmp_path / "tiles.csv"
+    manifest.write_text(f"0,0,{tiny}\n")
+
+    with pytest.raises(SystemExit) as caught:
+        cli.main(
+            [
+                "assemble",
+                str(tmp_path / "out.jpg"),
+                "--manifest",
+                str(manifest),
+                "--metadata",
+                "everything",
+            ]
+        )
+    assert caught.value.code == 2
+
+    error = capsys.readouterr().err
+    assert "invalid choice: 'everything'" in error
+    assert "exif-xmp" in error
 
 
 def test_the_console_script_is_declared():

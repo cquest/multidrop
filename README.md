@@ -20,12 +20,13 @@ canvas decodes to exactly what the source decoded to.
 * **Bounded memory**: the canvas plus one tile, never one resident copy per tile.
 * **Conformant output**: one ordinary baseline sequential codestream — one `SOF0`, one scan —
   decodable by `djpeg`, `jpegtran` and GDAL with no container involved.
+* **Metadata kept**: the Exif and XMP blocks of the first tile are carried onto the output.
 * **No silent repair**: a tile that is not on the iMCU grid is refused together with its two
   nearest aligned placements, and is never moved.
 
 ## Measured
 
-32 `jpegtran -crop` windows of a corpus panorama (8x4 grid), reassembled in one pass:
+32 `jpegtran -crop` tiles of a corpus panorama (8x4 grid), reassembled in one pass:
 
 | file | tile | crop (jpegtran) | assemble | coefdiff | bytes |
 |---|---|---|---|---|---|
@@ -42,17 +43,6 @@ Assembling those same tiles with `--optimize` gives 3523892 bytes, 1.8 % below t
 restart markers: on `v6m.jpg` the assembly drops from 3.01 s to **1.16 s** at 4 bands, still
 with 0 coefficients differing.  Full single-pass versus 2- and 4-band figures are in AGENTS.md.
 
-## Layout
-
-```
-pyproject.toml   Makefile   LICENCE.txt (WTFPL v2, verbatim)   AGENTS.md (contract, milestones)
-multidrop/jpeg/  headers.py (pure-Python marker walker)  _shim.c + _memmgr.c + _build.py
-                 (cffi API-mode shim over classic libjpeg, our jpeg_memory_mgr)
-                 libjpeg.py (the only module that touches libjpeg)
-multidrop/       grid.py (placement arithmetic)  assemble.py  parallel.py  splice.py
-                 meminfo.py  naming.py (tile names `C_L.jpg`)  cli.py
-spike_a.py  bench_b.py  bench_cli.py   tests/   docs/decisions/
-```
 
 ## Build and run
 
@@ -81,8 +71,8 @@ compiling and names the directories, the compiler's own error and the package to
 uv venv .venv && uv pip install cffi numpy pytest pytest-cov ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                    # 141 tests, corpus-dependent ones skip
-.venv/bin/python -m pytest -q --cov              # 84.7 % branch coverage, floor 80 %
+.venv/bin/python -m pytest -q                    # 170 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q --cov              # 86.2 % branch coverage, floor 80 %
 ```
 
 `Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make coverage`,
@@ -117,9 +107,10 @@ One console script, `multidrop` (also `python -m multidrop.cli`).  It is the onl
 project that prints; the library only logs.
 
 ```sh
-multidrop info v6m.jpg --grid 8x4          # structure, iMCU grid, cost of one canvas
+multidrop info v6m.jpg --grid 8x4          # structure, iMCU grid, metadata, cost of one canvas
 multidrop assemble out.jpg --dir tiles --grid 8x4 --backing file --window 8
 multidrop assemble out.jpg --manifest tiles.csv --optimize --report run.json
+multidrop assemble out.jpg --dir tiles --grid 8x4 --metadata all
 multidrop assemble out.jpg --dir tiles --grid 8x4 --jobs 4 --backing file --window 8
 ```
 
@@ -140,3 +131,19 @@ their entropy payloads into one scan whose joins carry `RSTn` markers.  Coeffici
 decoded frame stay identical; the entropy bytes near a seam do not, because a restart re-bases
 the DC predictor (ADR 005).  `--jobs` refuses `--optimize`, which would build one Huffman
 table set per band.  `--jobs 1`, the default, is the untouched single pass, byte-identical.
+
+`--metadata POLICY` decides what the output says about itself.  The coefficient path writes
+pixels and tables only — the tiles' `APPn` and `COM` segments are invisible to it — so they are
+carried separately: `exif-xmp` (the default) takes the Exif and XMP blocks of the **first** tile
+in painter order, `all` takes every `APPn` and `COM` segment that tile has, `none` writes a bare
+codestream.  Payloads are copied verbatim and never merged: N tiles carrying N different Exif
+blocks is a decision about the scene, not about the coefficients, so the first tile speaks and
+the others are silent.  The segments land right after `SOI`, outside the entropy write, which is
+why carrying them changes no byte of the scan, and in the `--jobs` path it is the parent that
+tags the joined stream once — the bands themselves stay metadata-free so the splicer can still
+demand identical heads.  The source's JFIF `APP0` is never copied, because
+`jpeg_write_coefficients` emits its own (and its own `APP14` Adobe when the tile carries the
+Adobe transform): two `APP0` segments in one file is not a thing we produce.  When the first
+tile's Exif declares a raster other than the canvas, the run warns and converts anyway.  Note
+for whoever cuts the tiles: plain `jpegtran -crop` drops Exif and XMP (`-copy none` and the
+default both drop them), so a cut that must keep them needs `jpegtran -copy all`.

@@ -64,6 +64,7 @@ PROCESS_NAMES = {
     0x0F: "differential lossless, arithmetic",
 }
 DAC = 0xCC
+COM = 0xFE
 
 
 def _zigzag_order(size: int = 8) -> tuple[int, ...]:

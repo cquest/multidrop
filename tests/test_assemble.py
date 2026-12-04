@@ -19,16 +19,30 @@ from conftest import have_tools
 import multidrop
 from multidrop import PlacementError, Tile
 from multidrop.jpeg import headers, libjpeg
+from multidrop.jpeg import metadata as meta
 
 needs_tools = pytest.mark.skipif(
     not have_tools("jpegtran", "djpeg", "cjpeg"), reason="libjpeg CLI tools are missing"
 )
 
 
-def crop(path, width: int, height: int, x: int, y: int) -> bytes:
-    """An aligned, metadata-free crop: the block copy the assembler must undo."""
+def crop(path, width: int, height: int, x: int, y: int, *, keep_metadata: bool = False) -> bytes:
+    """An aligned crop: the block copy the assembler must undo.
+
+    ``keep_metadata`` switches ``jpegtran`` from ``-copy none`` to ``-copy all``, which
+    keeps the source's Exif, XMP, ICC and comment segments on that window.  That is what
+    the first tile of a real multi-crop carries, and the assembler takes its metadata
+    from the first tile.
+    """
     done = subprocess.run(
-        ["jpegtran", "-crop", f"{width}x{height}+{x}+{y}", "-copy", "none", str(path)],
+        [
+            "jpegtran",
+            "-crop",
+            f"{width}x{height}+{x}+{y}",
+            "-copy",
+            "all" if keep_metadata else "none",
+            str(path),
+        ],
         capture_output=True,
         check=True,
     )
@@ -47,11 +61,26 @@ def pixel_digest(data: bytes) -> bytes:
     return subprocess.run(["md5sum"], input=done.stdout, capture_output=True, check=True).stdout
 
 
+def carried(data: bytes) -> list[tuple[str, bytes]]:
+    """The APP and COM segments of a codestream, as `(kind, payload)` pairs."""
+    return [(segment.kind, segment.payload) for segment in meta.read(data)]
+
+
+def carried_no_jfif(data: bytes) -> list[tuple[str, bytes]]:
+    """The same, without the JFIF APP0 the coefficient encoder writes for itself."""
+    return [(kind, payload) for kind, payload in carried(data) if kind != "jfif"]
+
+
 @needs_tools
 def test_two_halves_rebuild_the_source_exactly(corpus):
     path = corpus[0]
     source = path.read_bytes()
-    halves = [crop(path, 2880, 2880, 0, 0), crop(path, 2880, 2880, 2880, 0)]
+    # The first window keeps the source's metadata: that is what a real multi-crop
+    # gives the assembler, and the output must come back with those tags on it.
+    halves = [
+        crop(path, 2880, 2880, 0, 0, keep_metadata=True),
+        crop(path, 2880, 2880, 2880, 0),
+    ]
 
     out, report = multidrop.assemble(
         [Tile(0, 0, halves[0], "left"), Tile(2880, 0, halves[1], "right")]
@@ -74,6 +103,14 @@ def test_two_halves_rebuild_the_source_exactly(corpus):
             assert mine.shape == theirs.shape, index
             assert numpy.array_equal(mine, theirs), (index, int((mine != theirs).sum()))
     assert pixel_digest(out) == pixel_digest(source)
+
+    # The Exif and XMP blocks of the first half are on the output once each, ahead of
+    # everything the encoder writes itself; the second half contributes nothing.
+    want = [(kind, payload) for kind, payload in carried(halves[0]) if kind in ("exif", "xmp")]
+    assert carried_no_jfif(out) == want
+    order = [marker for marker, _offset, _payload in headers.iter_markers(out)]
+    app_at = [index for index, marker in enumerate(order) if marker in headers.JPEG_APPn]
+    assert app_at[: len(want)] == list(range(len(want))), "the carried segments come first"
 
 
 @needs_tools
@@ -355,3 +392,111 @@ def test_the_assembled_codestream_is_a_single_baseline_scan(corpus):
     assert image.process_name == "baseline sequential"
     assert image.scans == 1
     assert image.sampling_label() == "1:h2v1,2:h1v1,3:h1v1"
+
+
+# -------------------------------------------------------------------- metadata
+
+
+@needs_tools
+def test_the_first_tile_gives_the_output_its_exif_and_xmp(corpus, caplog) -> None:
+    """The tags of the first window survive, byte for byte and exactly once."""
+    path = corpus[0]
+    tiles = [
+        Tile(0, 0, crop(path, 2880, 2880, 0, 0, keep_metadata=True), "left"),
+        Tile(2880, 0, crop(path, 2880, 2880, 2880, 0), "right"),
+    ]
+    out, report = multidrop.assemble(tiles)
+
+    want = [(kind, payload) for kind, payload in carried(tiles[0].data) if kind in ("exif", "xmp")]
+    assert carried_no_jfif(out) == want
+    assert report.metadata_policy == "exif-xmp"
+    assert report.metadata_kinds == tuple(kind for kind, _ in want)
+    assert report.metadata_bytes == sum(len(payload) + 4 for _, payload in want)
+    # This file's Exif block declares exactly the canvas the tiles build, so the
+    # cross-check has nothing to say.
+    assert not [record for record in caplog.records if "different raster" in record.getMessage()]
+
+
+@needs_tools
+def test_the_all_policy_reproduces_every_segment_of_the_first_tile(corpus) -> None:
+    path = corpus[0]
+    first = crop(path, 2880, 2880, 0, 0, keep_metadata=True)
+    tiles = [Tile(0, 0, first, "left"), Tile(2880, 0, crop(path, 2880, 2880, 2880, 0), "right")]
+
+    out, report = multidrop.assemble(tiles, metadata="all")
+
+    assert carried_no_jfif(out) == carried_no_jfif(first)
+    assert len([kind for kind, _ in carried(out) if kind == "jfif"]) == 1, (
+        "only the encoder's own JFIF APP0, not the tile's as well"
+    )
+    assert report.metadata_bytes == sum(
+        segment.size for segment in meta.select(meta.read(first), "all")
+    )
+
+
+@needs_tools
+def test_carrying_metadata_changes_no_byte_of_the_scan(fixtures) -> None:
+    """Metadata is inserted around the encode, never folded into it."""
+    data = fixtures["444.jpg"].read_bytes()
+    tags = (
+        meta.Segment("exif", 0xE1, jpegbuild.exif_app1(5760, 2880)[4:]),
+        meta.Segment("xmp", 0xE1, jpegbuild.xmp_app1()[4:]),
+    )
+
+    with_tags, report = multidrop.assemble([Tile(0, 0, meta.insert(data, tags), "one")])
+    bare, bare_report = multidrop.assemble([Tile(0, 0, data, "one")])
+
+    assert with_tags == meta.insert(bare, tags)
+    assert report.metadata_bytes == sum(tag.size for tag in tags)
+    assert bare_report.metadata_bytes == 0
+    assert pixel_digest(with_tags) == pixel_digest(bare)
+
+
+@needs_tools
+def test_the_metadata_of_a_later_tile_is_not_carried(fixtures) -> None:
+    """The first tile owns the metadata: two copies would be a merge conflict."""
+    path = fixtures["gray.jpg"]
+    tags = (meta.Segment("xmp", 0xE1, jpegbuild.xmp_app1()[4:]),)
+    tiles = [
+        Tile(0, 0, crop(path, 2880, 2880, 0, 0), "left"),
+        Tile(2880, 0, meta.insert(crop(path, 2880, 2880, 2880, 0), tags), "right"),
+    ]
+
+    out, report = multidrop.assemble(tiles)
+
+    assert carried_no_jfif(out) == []
+    assert report.metadata_bytes == 0 and report.metadata_kinds == ()
+
+
+@needs_tools
+def test_the_none_policy_carries_nothing_of_the_tile_s(corpus) -> None:
+    path = corpus[0]
+    tiles = [
+        Tile(0, 0, crop(path, 2880, 2880, 0, 0, keep_metadata=True), "left"),
+        Tile(2880, 0, crop(path, 2880, 2880, 2880, 0), "right"),
+    ]
+    out, report = multidrop.assemble(tiles, metadata="none")
+
+    # Only what the encoder writes for itself is left: one JFIF APP0.
+    assert [kind for kind, _ in carried(out)] == ["jfif"]
+    assert report.metadata_bytes == 0
+
+
+def test_an_unknown_metadata_policy_is_refused_before_anything_is_read() -> None:
+    with pytest.raises(PlacementError, match="exif-xmp all none"):
+        multidrop.assemble([Tile(0, 0, b"not a jpeg", "junk")], metadata="everything")
+
+
+@needs_tools
+def test_a_canvas_that_is_not_the_exif_raster_warns(corpus, caplog) -> None:
+    """A resized multi-crop keeps the tags and says out loud what they describe."""
+    path = corpus[0]
+    tiles = [
+        Tile(0, 0, crop(path, 2880, 2880, 0, 0, keep_metadata=True), "left"),
+        Tile(2880, 0, crop(path, 2880, 2880, 2880, 0), "right"),
+    ]
+    out, _ = multidrop.assemble(tiles, canvas=(5760, 2896))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("declares 5760x2880 in its Exif block" in line for line in messages)
+    assert carried(out)[0][0] in ("exif", "xmp"), "the warning does not drop the tags"
