@@ -17,7 +17,10 @@ canvas decodes to exactly what the source decoded to.
 
 * **Exact**: 0 coefficients differing from the source, and a decoded frame identical to its
   digest to digest.
-* **Bounded memory**: the canvas plus one tile, never one resident copy per tile.
+* **Bounded memory**: the canvas plus one tile of coefficients, plus one tile of input — a tile
+  handed over as a `Path` is mapped for one read at a time and released again, so N tiles on disk
+  never become N resident copies.  A file backing plus a resident window brings the canvas term
+  down too.
 * **Conformant output**: one ordinary baseline sequential codestream — one `SOF0`, one scan —
   decodable by `djpeg`, `jpegtran` and GDAL with no container involved.
 * **Metadata kept**: the Exif and XMP blocks of the first tile are carried onto the output.
@@ -42,6 +45,15 @@ Assembling those same tiles with `--optimize` gives 3523892 bytes, 1.8 % below t
 `--jobs 2|4` assembles horizontal bands in parallel and joins them with
 restart markers: on `v6m.jpg` the assembly drops from 3.01 s to **1.16 s** at 4 bands, still
 with 0 coefficients differing.  Full single-pass versus 2- and 4-band figures are in AGENTS.md.
+Tiles given as file paths rather than as bytes stay on disk: each tile is mapped for one read and
+released at the end of it, whatever number of reads the copy takes (ADR 007).  Measured in a clean
+process that keeps its own output on the 32-tile `v6m.jpg` grid (483 MiB of canvas coefficients,
+the same 16 948 551 bytes out either way), the peak is
+
+| tiles given as | `--backing file --window 8` | `--backing library` |
+|---|---|---|
+| `bytes` | 145 MiB | 597 MiB |
+| `Path` | **129 MiB** | **581 MiB** |
 
 
 ## Build and run
@@ -71,8 +83,8 @@ compiling and names the directories, the compiler's own error and the package to
 uv venv .venv && uv pip install cffi numpy pytest pytest-cov ruff
 pkg-config --modversion libjpeg                  # 2.1.5 on this host, JPEG_LIB_VERSION 80
 .venv/bin/python -m multidrop.jpeg._build        # -> multidrop/jpeg/_jpegshim*.so
-.venv/bin/python -m pytest -q                    # 170 tests, corpus-dependent ones skip
-.venv/bin/python -m pytest -q --cov              # 86.2 % branch coverage, floor 80 %
+.venv/bin/python -m pytest -q                    # 189 tests, corpus-dependent ones skip
+.venv/bin/python -m pytest -q --cov              # 86.6 % branch coverage, floor 80 %
 ```
 
 `Makefile` wraps those steps: `make venv`, `make shim`, `make test`, `make coverage`,
@@ -123,8 +135,8 @@ numbers are read as integers, which makes `07_2.jpg` the same cell as `7_2.jpg`;
 on one cell, a cell outside `--grid`, and a directory that mixes both naming rules are all
 refusals.  A cell with no tile stays a hole, zero-filled.  A refusal exits 1 naming the
 constraint that failed and writes nothing.  `--json` and `--report FILE` give the run
-report: canvas, iMCU, placements, overlaps, byte counts, mapped and released coefficient
-bytes, peak RSS.
+report: canvas, iMCU, placements, overlaps, byte counts, `input_tile_bytes` (the largest tile),
+mapped and released coefficient bytes, peak RSS.
 
 `--jobs 2` or `--jobs 4` assembles that many horizontal bands in their own processes and joins
 their entropy payloads into one scan whose joins carry `RSTn` markers.  Coefficients and
@@ -147,3 +159,10 @@ Adobe transform): two `APP0` segments in one file is not a thing we produce.  Wh
 tile's Exif declares a raster other than the canvas, the run warns and converts anyway.  Note
 for whoever cuts the tiles: plain `jpegtran -crop` drops Exif and XMP (`-copy none` and the
 default both drop them), so a cut that must keep them needs `jpegtran -copy all`.
+
+Tiles are read from disk one at a time, never all at once.  The CLI hands the library a
+`Path`, and `inputs.open_input()` opens, maps read-only and closes that file again at the end
+of **each** read — headers, the first tile's segments, the canvas opener, the paste, the write
+template.  What the run costs of input is therefore the largest tile, not the sum of them
+(`input … MiB in N tile(s), largest … MiB` in the report).  A tile file whose size changed
+since its headers were read is refused before anything is written (ADR 007).

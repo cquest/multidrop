@@ -9,10 +9,13 @@ at all, and has no coefficient access (libjpeg-turbo issue #771).
 from __future__ import annotations
 
 import contextlib
+import mmap
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy
+
+from .headers import ReadBuffer
 
 try:  # pragma: no cover - built by multidrop.jpeg._build
     from . import _jpegshim as _shim
@@ -123,7 +126,7 @@ class CoefficientSource:
 
     def __init__(
         self,
-        data: bytes,
+        data: ReadBuffer,
         name: str = "<memory>",
         *,
         max_mem: int | None = None,
@@ -137,9 +140,15 @@ class CoefficientSource:
         if self._ctx == self._ffi.NULL:
             raise LibjpegError("could not allocate a libjpeg context")
         self._closed = False
+        # Two shapes of input, one buffer for libjpeg.  cffi maps ``bytes`` straight
+        # onto the ``unsigned char *`` argument; a read-only file mapping needs
+        # ``from_buffer``, which is the only way through and is refused for bytes
+        # because they are read-only.  The cdata keeps the mapping alive, and so does
+        # ``self._data``, which is what holds the tile's pages for this read.
+        buffer = self._ffi.from_buffer(data) if isinstance(data, mmap.mmap) else data
         code = self._lib.md_read_coeff(
             self._ctx,
-            data,
+            buffer,
             len(data),
             max_mem or 0,
             backing_code(backing),

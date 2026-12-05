@@ -102,9 +102,24 @@ Standalone library
 
 ## Memory model (what is true, measured)
 * **What bounds memory is the order of operations**: `assemble()` opens one tile,
-  pastes it, closes it, then opens the next. Peak = canvas + one tile. Measured on the
+  pastes it, closes it, then opens the next. Peak = canvas + one tile of coefficients,
+  plus whatever of the input the caller keeps resident (next bullet). Measured on the
   worst corpus case, `v6m.jpg` in halves: 483 MiB canvas + 242 MiB tile → **808 MiB**
   peak, versus **1007 MiB** when both tiles stay open.
+* **The input is a third term, and it is bounded too.** `Tile.data` is either the
+  codestream as `bytes` or the `Path` of the file holding it. A path is opened by
+  `inputs.open_input()` for one read and closed at the end of that read — headers,
+  the first tile's APP segments, the canvas opener, the paste, the write template —
+  so N tiles on disk add one tile to the peak, not N tiles of memory. Measured on the
+  32-tile grid of `v6m.jpg` (16.2 MiB of tiles, same 16 948 551 bytes out either way):
+  file backing with an 8 MiB window **145 MiB with bytes, 129 MiB with paths**; library
+  manager **597 MiB with bytes, 581 MiB with paths**. Mapping is not laziness — libjpeg
+  walks the whole scan, so every page of a tile faults — what it buys is eviction: an
+  unmapped tile leaves no anonymous memory behind, and what was read stays reclaimable
+  page cache. A tile file whose size changed since its headers were read is refused
+  before a byte of the canvas is written. The pair was measured on that grid in a clean
+  process holding its own output (the 590/127 MiB figures above come from the CLI run,
+  which writes it to a file instead). ADR 007.
 * **`mem->max_memory_to_use` does NOT bound memory on this library.** The distribution
   build of libjpeg-turbo has no virtual-array backing store: `jmemnobs.c` answers
   `jopen_backing_store()` with `ERREXIT("Backing store not supported")` (libtiff's
@@ -154,10 +169,12 @@ out, report = assemble(
 `jobs` horizontal bands, assembles one per process, and joins their entropy payloads into one
 scan with restart markers; it returns a `ParallelReport` with `restart_interval`, `mcus`,
 `markers` and per-band `seconds`, `peak_rss_kib`, `crossed`.  ADR 005.
+A `Tile` carries its codestream as `bytes` or as the `Path` of the file holding it: a path is
+mapped for one read at a time and released again, which is what keeps the input out of the peak.
 `Report` carries `canvas`, `mcu`, `placements`, `overlaps`, `source_bytes`,
-`output_bytes`, `metadata_policy`/`metadata_bytes`/`metadata_kinds`, and for a file-backed
-run `mapped_bytes`/`released_bytes` from the memory manager. Layers: `jpeg/headers.py` and
-`jpeg/metadata.py` (pure Python) → `jpeg/libjpeg.py`
+`input_tile_bytes`, `output_bytes`, `metadata_policy`/`metadata_bytes`/`metadata_kinds`, and for
+a file-backed run `mapped_bytes`/`released_bytes` from the memory manager. Layers:
+`jpeg/headers.py`, `jpeg/metadata.py` and `inputs.py` (pure Python) → `jpeg/libjpeg.py`
 (`CoefficientSource`, `Canvas`, `LibjpegError`, `abi_probe`) → `grid.py` (pure-Python
 rect→block math: `blocks_for`, `plan_paste`, `nearest_aligned`,
 `fit_inside`, `unaligned_message`) → `assemble.py` (spec pass, compatibility,
@@ -180,11 +197,14 @@ docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           004-file-backed-coefficient-memory.md
                           005-band-parallel-assembly.md
                           006-metadata-from-the-first-tile.md
+                          007-input-window-mapped-tiles.md
 multidrop/
-  __init__.py  grid.py  assemble.py  parallel.py  splice.py  meminfo.py  naming.py  cli.py
+  __init__.py  grid.py  inputs.py  assemble.py  parallel.py  splice.py  meminfo.py
+  naming.py  cli.py
   jpeg/  headers.py  metadata.py  libjpeg.py  _shim.c  _memmgr.c  _build.py  (_jpegshim*.so, generated)
-tests/   conftest.py  jpegbuild.py  test_headers.py  test_libjpeg.py  test_assemble.py
-         test_cli.py  test_metadata.py  test_parallel.py  test_naming.py  test_build.py
+tests/   conftest.py  jpegbuild.py  test_headers.py  test_inputs.py  test_libjpeg.py
+         test_assemble.py  test_cli.py  test_metadata.py  test_parallel.py
+         test_naming.py  test_build.py
 spike_a.py              milestone A harness: cross-check, round trip, sizes, RSS
 bench_b.py              milestone B harness: crop a corpus file, reassemble, verify
                         (takes --backing and --window)
@@ -221,7 +241,7 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
 * Ruff (line length 100, `E,F,I,UP,B,SIM`), `ruff format`. mypy strict configured.
 * Coverage: `make coverage` (`pytest --cov`; configuration in `pyproject.toml`, branch
   coverage of `multidrop/` only — the coefficient copy itself is C, measured by the corpus
-  round trips, not by coverage.py).  Baseline measured: **86.2 %** over 170 tests (the first
+  round trips, not by coverage.py).  Baseline measured: **86.6 %** over 189 tests (the first
   such run surfaced the dead `grid.uncovered()` helper, whose removal accounts for two of the
   points).
   `parallel = true` only keeps data files apart: coverage.py cannot follow the forked band
@@ -235,10 +255,10 @@ bench_cli.py            benchmark through the unmodified CLI: jpegtran -crop gri
   container job on the **v6b ABI** (`libjpeg62-turbo-dev`), which is the only runtime check of
   the compatibility layer at the top of `_shim.c` (until that job has run, treat the layer as
   compile-checked only).  The corpus **is** committed (`test_data/`, four panoramas, 48 MB),
-  so every job runs the full suite: measured **170 passed, 86.2 %** in 100 s.  When no
+  so every job runs the full suite: measured **189 passed, 86.6 %** in 127 s.  When no
   panorama is present the suite seeds its fixtures with `spike_a.seed_image()` — a gradient
-  with one hard edge, encoded at the corpus raster size — and the 18 corpus-dependent tests
-  skip: measured **143 passed, 18 skipped, 85.7 %** in 15 s, the configuration
+  with one hard edge, encoded at the corpus raster size — and the 19 corpus-dependent tests
+  skip: measured **161 passed, 19 skipped, 86.1 %** in 17 s, the configuration
   `MULTIDROP_CORPUS=/nonexistent` reproduces.
   `paths.corpus_dir()` (root module, shared by the suite, `spike_a.py` and the benches) resolves
   the corpus: `MULTIDROP_CORPUS`, then `test_data/` in the repository, then the maintainer's
@@ -300,6 +320,7 @@ ADR 005.
 | **E1 — done** | CLI (`multidrop/cli.py`, argparse, the only module that prints): `info` and `assemble`; tiles from a `x,y,path` manifest (painter order, line-numbered errors, relative paths resolved against the manifest) or a `--dir` + `--grid` directory; every `assemble()` option mirrored (`--canvas`, `--backing`, `--window`, `--optimize`, `--replace`); `--json` and `--report FILE`; `[project.scripts]` entry | met: 18 CLI tests in `tests/test_cli.py`; the CLI's bytes equal the library API's on the same tiles; a refusal exits 1 naming the constraint and leaves no output file; `--replace` guards an existing output |
 | E | process preservation for progressive/arithmetic sources (scan script), packaging (vendored libjpeg-turbo), 200 MP+ benchmark | no regression in exactness; one 200 MP panorama assembled with a bounded peak, faster than chained `jpegtran -drop` |
 | **F — done** | band-parallel assembly: `split_bands()` on whole iMCU rows, one band per process (`ProcessPoolExecutor`), `restart_interval` through the shim, `splice.py` byte surgery (patch the `SOF0` height, keep one header, one `RSTn` per seam, one global marker counter), `assemble_parallel()`, `--jobs {1,2,4}` | met: 0 differing coefficients and an identical `djpeg` frame on every 2- and 4-band run; the joined stream is one conform baseline scan (one `SOF0` at full height, `DRI`, `total_MCUs // interval - 1` cycling markers) that `jpegtran -copy none` re-encodes to the single-pass bytes and GDAL opens; v6m 3.01 s → 1.16 s at 4 bands, gopromax1 peak 83 → 45 MiB; byte equality with the single pass is **not** the contract, because a restart re-bases the DC predictor (ADR 005) |
+| **G — done** | input window: `Tile.data` accepts `bytes` or the `Path` of the tile file; `inputs.open_input()` maps a path for one read (headers, first tile's `APP` segments, canvas opener, paste, write template) and closes it at the end of that read; the size read with the headers is re-checked on every later open; `Report.input_tile_bytes`; the CLI hands paths to the library | met: the same tiles as bytes and as paths produce **identical output bytes** (single pass and `--jobs 2`); a mapping counter proves no two tiles are ever mapped at once (6 reads for two tiles, peak 1, all closed); the 32-tile `v6m.jpg` grid peaks at **129 MiB against 145 MiB** with the file backing (581 against 597 MiB through the library manager) for the same 16 948 551 bytes out (ADR 007) |
 
 ## Open questions, do not silently decide
 * Keep the entropy process of a progressive/arithmetic source, or always emit baseline
@@ -320,8 +341,10 @@ ADR 005.
   order **where the two tiles actually disagree**; uncovered canvas regions decode to
   zero coefficients, never to leftover data.
 * Memory tests: the cap failure is asserted, and a clean-process peak proves the
-  canvas + one tile model.
-* Metadata tests: the Exif and XMP blocks of the first tile are on the output verbatim,
+  canvas + one tile model. The input term is proved too: a mapping counter shows one
+  tile open at a time, and a clean-process pair on the 32-tile grid shows the same
+  output bytes with the tiles cheaper by their whole size when they are held as
+  `bytes` instead of staying on disk as `Path`.
   once, before the tables; `all` reproduces that tile's `APPn`/`COM` list; `none` leaves
   only the encoder's own boilerplate; the scan bytes are unchanged by carrying them; the
   band-parallel path inserts once, after the join.

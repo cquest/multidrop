@@ -1,7 +1,8 @@
-# The four reference panoramas are not in this repository, so the suite seeds its own
-# fixtures: spike_a.seed_image() codes a gradient at the corpus raster size when no
-# panorama is present.  Only the corpus-dependent tests then skip.  Measured on this
-# configuration: 118 passed, 14 skipped, 84.2 % branch coverage, floor 80 %.
+# The four reference panoramas are committed in test_data/, so the test jobs run the full
+# suite: measured 189 passed, 86.6 % branch coverage, floor 80 %.  Without a panorama the
+# suite seeds its own fixtures (spike_a.seed_image() codes a gradient at the corpus raster
+# size) and only the corpus-dependent tests skip: measured 161 passed, 19 skipped, 86.1 %
+# with MULTIDROP_CORPUS=/nonexistent.
 name: CI
 
 on:
@@ -22,7 +23,7 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip ruff
       - run: ruff check .
-      - run: ruff format --check multidrop tests paths.py
+      - run: ruff format --check multidrop tests paths.py bench_b.py bench_cli.py spike_a.py
 
   # libjpeg-turbo built against the v7/v8 API (JPEG_LIB_VERSION 70 or 80), which is what
   # Ubuntu ships.  The shim is compiled from scratch on every runner: that build is the

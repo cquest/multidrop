@@ -16,8 +16,14 @@ frame.
 
 from __future__ import annotations
 
+import mmap
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+
+#: What a codestream may be read from: bytes in memory, or the read-only mapping of
+#: a file that ``inputs.open_input`` hands back.  Every reader here accepts both,
+#: and none of them copies the buffer.
+ReadBuffer = bytes | mmap.mmap
 
 SOI = 0xD8
 EOI = 0xD9
@@ -184,7 +190,7 @@ class JpegCodestream:
         }
 
 
-def _skip_entropy_data(data: bytes, pos: int) -> int:
+def _skip_entropy_data(data: ReadBuffer, pos: int) -> int:
     """Advance past scan data to the next marker.
 
     Inside the entropy stream, 0xFF is only a marker when the following byte is
@@ -205,7 +211,7 @@ def _skip_entropy_data(data: bytes, pos: int) -> int:
         pos += 2 if following == 0x00 else 1
 
 
-def iter_markers(data: bytes) -> Iterator[tuple[int, int, bytes]]:
+def iter_markers(data: ReadBuffer) -> Iterator[tuple[int, int, bytes]]:
     """Yield ``(marker, offset, payload)`` for every marker segment.
 
     Yields entropy data segments as ``(SOS, offset, b'')`` and stops at EOI.
@@ -277,7 +283,7 @@ def parse_quantization(payload: bytes) -> Iterator[tuple[int, tuple[int, ...]]]:
         i += 1 + count * 64
 
 
-def parse(data: bytes) -> JpegCodestream:
+def parse(data: ReadBuffer) -> JpegCodestream:
     """Read the structure of the first (and only) frame of a codestream."""
     width = height = precision = 0
     sof_marker = -1

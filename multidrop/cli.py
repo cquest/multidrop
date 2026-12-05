@@ -28,6 +28,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from . import inputs
 from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble
 from .grid import BAND_COUNTS, blocks_for
 from .jpeg import headers
@@ -83,7 +84,9 @@ def read_manifest(path: Path) -> list[Tile]:
             tile_path = path.parent / tile_path
         if not tile_path.is_file():
             raise CliError(f"{path}:{number}: no such tile: {tile_path}")
-        tiles.append(Tile(x, y, tile_path.read_bytes(), tile_path.name))
+        # The path travels to the copy: the tile is read one mapping at a time, so a
+        # manifest of a thousand tiles costs one tile of memory, not a thousand.
+        tiles.append(Tile(x, y, tile_path, tile_path.name))
     if not tiles:
         raise CliError(f"{path}: no tile lines")
     return tiles
@@ -122,9 +125,10 @@ def grid_tiles(directory: Path, grid: tuple[int, int]) -> list[Tile]:
             f"at column {loose[0][0]}, row {loose[0][1]}"
         )
     anchor = next((path for path, column, row in cells if (column, row) == (0, 0)), cells[0][0])
-    stride = headers.parse(anchor.read_bytes())
+    with inputs.open_input(anchor, anchor.name) as data:
+        stride = headers.parse(data)
     return [
-        Tile(column * stride.width, row * stride.height, path.read_bytes(), path.name)
+        Tile(column * stride.width, row * stride.height, path, path.name)
         for path, column, row in cells
     ]
 
@@ -264,6 +268,7 @@ def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) ->
             for first, second, rect in report.overlaps
         ],
         "source_bytes": report.source_bytes,
+        "input_tile_bytes": report.input_tile_bytes,
         "output_bytes": len(out),
         "metadata": {
             "policy": report.metadata_policy,
@@ -304,6 +309,7 @@ def _parallel_payload(
             for band in run.bands
         ],
         "source_bytes": run.source_bytes,
+        "input_tile_bytes": run.input_tile_bytes,
         "output_bytes": len(out),
         "metadata": {
             "policy": run.metadata_policy,
@@ -317,9 +323,11 @@ def _parallel_payload(
 
 
 def command_info(args: argparse.Namespace) -> int:
-    data = args.input.read_bytes()
     try:
-        report = describe_codestream(data, args.grid)
+        with inputs.open_input(args.input, args.input.name) as data:
+            report = describe_codestream(data, args.grid)
+    except inputs.InputError as exc:
+        raise CliError(str(exc)) from exc
     except headers.JpegStructureError as exc:
         raise CliError(f"{args.input}: {exc}") from exc
     if args.json:
@@ -414,6 +422,12 @@ def command_assemble(args: argparse.Namespace) -> int:
             f"  metadata {metadata['policy']}: {'+'.join(metadata['kinds'])} "
             f"({metadata['bytes']} B) taken from the first tile"
         )
+    largest = payload["input_tile_bytes"]
+    print(
+        f"  input {payload['source_bytes'] / 1048576:.1f} MiB in "
+        f"{payload['tiles']} tile(s), largest {largest / 1048576:.2f} MiB: "
+        "a path is mapped for one read at a time"
+    )
     if payload["jobs"] > 1:
         print(
             f"  {payload['jobs']} bands joined by restart markers: interval "
@@ -482,7 +496,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return args.func(args)
-    except (CliError, PlacementError, LibjpegError, headers.JpegStructureError) as exc:
+    except (
+        CliError,
+        PlacementError,
+        LibjpegError,
+        inputs.InputError,
+        headers.JpegStructureError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:

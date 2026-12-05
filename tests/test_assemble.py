@@ -7,6 +7,7 @@ source coefficients exactly.
 
 from __future__ import annotations
 
+import mmap
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ import pytest
 from conftest import have_tools
 
 import multidrop
-from multidrop import PlacementError, Tile
+from multidrop import PlacementError, Tile, inputs
 from multidrop.jpeg import headers, libjpeg
 from multidrop.jpeg import metadata as meta
 
@@ -500,3 +501,192 @@ def test_a_canvas_that_is_not_the_exif_raster_warns(corpus, caplog) -> None:
     messages = [record.getMessage() for record in caplog.records]
     assert any("declares 5760x2880 in its Exif block" in line for line in messages)
     assert carried(out)[0][0] in ("exif", "xmp"), "the warning does not drop the tags"
+
+
+# ---------------------------------------------------------------- the input window (ADR 007)
+
+
+class _MappingCounter:
+    """Stand-in for the `mmap` module inside `multidrop.inputs`.
+
+    It counts how many mappings exist at once, which is the property the input
+    window is about: the copy opens a tile, reads it, releases it, and only then
+    touches the next one.
+    """
+
+    ACCESS_READ = mmap.ACCESS_READ
+
+    def __init__(self) -> None:
+        self.live = 0
+        self.peak = 0
+        self.opened = 0
+        self.released = 0
+
+    def mmap(self, fd: int, length: int, **kwargs) -> mmap.mmap:
+        outer = self
+
+        class Tracked(mmap.mmap):
+            def close(self) -> None:
+                outer.live -= 1
+                outer.released += 1
+                super().close()
+
+        view = Tracked(fd, length, **kwargs)
+        outer.opened += 1
+        outer.live += 1
+        outer.peak = max(outer.peak, outer.live)
+        return view
+
+
+def _tile_files(tmp_path: Path, halves: list[bytes]) -> list[Path]:
+    """The same codestreams as files, which is how a real multi-crop arrives."""
+    files = []
+    for index, data in enumerate(halves):
+        path = tmp_path / f"{index}_0.jpg"
+        path.write_bytes(data)
+        files.append(path)
+    return files
+
+
+@needs_tools
+def test_a_tile_given_as_a_path_gives_the_identical_codestream(fixtures, tmp_path) -> None:
+    """The contract is one codestream, whatever form the tile arrives in."""
+    source = fixtures["444.jpg"]
+    halves = [
+        crop(source, 2880, 2880, 0, 0),
+        crop(source, 2880, 2880, 2880, 0),
+    ]
+    files = _tile_files(tmp_path, halves)
+
+    from_bytes, _ = multidrop.assemble(
+        [Tile(0, 0, halves[0], "left"), Tile(2880, 0, halves[1], "right")]
+    )
+    from_paths, report = multidrop.assemble(
+        [Tile(0, 0, files[0], "left"), Tile(2880, 0, files[1], "right")]
+    )
+
+    assert from_paths == from_bytes
+    assert pixel_digest(from_paths) == pixel_digest(source.read_bytes())
+    assert report.source_bytes == sum(len(data) for data in halves)
+    assert report.input_tile_bytes == max(len(data) for data in halves)
+
+
+@needs_tools
+def test_no_two_tiles_are_ever_mapped_at_once(fixtures, tmp_path, monkeypatch) -> None:
+    """Six reads, one at a time: that is the whole memory claim of ADR 007."""
+    source = fixtures["444.jpg"]
+    files = _tile_files(
+        tmp_path,
+        [
+            crop(source, 2880, 2880, 0, 0),
+            crop(source, 2880, 2880, 2880, 0),
+        ],
+    )
+    counter = _MappingCounter()
+    monkeypatch.setattr(inputs, "mmap", counter)
+
+    multidrop.assemble([Tile(0, 0, files[0], "left"), Tile(2880, 0, files[1], "right")])
+
+    # headers of each tile (2), then one read of the first tile serving both its APP
+    # segments and the canvas opener, one read per paste (2), one for the write template.
+    assert counter.opened == 6
+    assert counter.peak == 1
+    assert counter.released == counter.opened, "a mapping was left open"
+
+
+def test_a_tile_file_that_is_not_there_is_refused_by_name(tmp_path) -> None:
+    """Nothing is allocated before the tiles are known to be readable."""
+    missing = tmp_path / "absent.jpg"
+    with pytest.raises(PlacementError, match="absent.jpg: cannot read the tile"):
+        multidrop.assemble([Tile(0, 0, missing, "absent.jpg")])
+    with pytest.raises(PlacementError, match=r"tile at \(0, 0\): cannot read the tile"):
+        multidrop.assemble([Tile(0, 0, missing, "")])
+
+
+GRID_PROBE = '''
+"""Assemble one 32-tile grid in a clean process and print its peak RSS.
+
+``mode`` is ``bytes`` (every tile read into memory before the copy) or ``path``
+(each tile mapped for one read), which is the whole difference ADR 007 is about.
+VmHWM is a process high-water mark, so the two modes need separate processes.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from multidrop import Tile, assemble
+
+manifest, mode = Path(sys.argv[2]), sys.argv[3]
+backing, window = sys.argv[4], int(sys.argv[5])
+
+tiles = []
+for line in manifest.read_text().splitlines():
+    x, y, raw = [part.strip() for part in line.split(",")]
+    path = Path(raw)
+    if not path.is_absolute():
+        path = manifest.parent / path
+    data = path if mode == "path" else path.read_bytes()
+    tiles.append(Tile(int(x), int(y), data, path.name))
+
+assemble(tiles, backing=backing, memory_window=(window << 20) if window else None)
+status = open("/proc/self/status").read()
+print(int(status.split("VmHWM:")[1].split()[0]) // 1024)
+'''
+
+
+def _grid_windows(width: int, height: int, columns: int, rows: int, mcu: int):
+    """Tile windows of a regular grid, the way ``jpegtran -crop`` can cut them.
+
+    The tile size is the grid share rounded up to a whole iMCU, so every offset
+    is on the iMCU grid; the last column and row are clipped to the image, which
+    is what the source's own partial iMCU row and column look like.
+    """
+    share_w = -(-width // columns)
+    share_h = -(-height // rows)
+    tile_w = -(-share_w // mcu) * mcu
+    tile_h = -(-share_h // mcu) * mcu
+    for y in range(0, height, tile_h):
+        for x in range(0, width, tile_w):
+            yield x, y, min(tile_w, width - x), min(tile_h, height - y)
+
+
+@pytest.fixture(scope="session")
+def v6m_grid(corpus, tmp_path_factory):
+    """v6m.jpg cut into 32 tiles on disk: the input term at a realistic weight."""
+    path = next((p for p in corpus if p.name == "v6m.jpg"), None)
+    if path is None:
+        pytest.skip("v6m.jpg is not in the corpus")
+    directory = tmp_path_factory.mktemp("v6m-grid")
+    lines = []
+    for index, (x, y, width, height) in enumerate(_grid_windows(13000, 6500, 8, 4, 8)):
+        tile = directory / f"{index:02d}.jpg"
+        tile.write_bytes(crop(path, width, height, x, y))
+        lines.append(f"{x},{y},{tile}")
+    manifest = directory / "tiles.csv"
+    manifest.write_text("\n".join(lines) + "\n")
+    return manifest
+
+
+@needs_tools
+def test_a_path_backed_grid_keeps_its_input_out_of_the_peak(v6m_grid):
+    """32 tiles on disk add one tile to the peak, not 32 tiles of memory.
+
+    v6m.jpg on an 8x4 grid: 16.2 MiB of tiles, a canvas of 483 MiB of
+    coefficients, and a file-backed run with an 8 MiB window that measured
+    127 MiB with every tile resident.  The input is then a tenth of the peak,
+    which is exactly what mapping one tile at a time removes.
+    """
+    root = Path(__file__).resolve().parents[1]
+    peaks = {}
+    for mode in ("bytes", "path"):
+        probe = subprocess.run(
+            [sys.executable, "-c", GRID_PROBE, str(root), str(v6m_grid), mode, "file", "8"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        peaks[mode] = int(probe.stdout.strip())
+
+    assert peaks["path"] < peaks["bytes"], peaks
+    # The tiles weigh 16.2 MiB; a third of that is the smallest claim worth a guard.
+    assert peaks["bytes"] - peaks["path"] >= 5, peaks

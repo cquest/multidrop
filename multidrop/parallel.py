@@ -25,6 +25,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
+from . import inputs
 from .assemble import (
     DEFAULT_BACKING,
     DEFAULT_MAX_MEM,
@@ -33,6 +34,7 @@ from .assemble import (
     _crosscheck_exif_raster,
     assemble,
     check_compatible,
+    opened,
     read_spec,
 )
 from .grid import (
@@ -82,6 +84,9 @@ class ParallelReport:
     peak_kib: int
     output_bytes: int
     source_bytes: int
+    #: Largest single input: what one mapping costs at the peak when the tiles come
+    #: from paths (ADR 007).
+    input_tile_bytes: int = 0
     metadata_policy: str = meta.DEFAULT_POLICY
     metadata_bytes: int = 0
     metadata_kinds: tuple[str, ...] = ()
@@ -155,6 +160,8 @@ def _band_tiles(
             continue
         if tile.y < band.y0 or bottom > band.bottom:
             crossed += 1
+        # The bytes travel as the caller gave them: a path is opened by the worker
+        # that pastes the tile, not carried across the process boundary as a buffer.
         picked.append(Tile(tile.x, tile.y - band.y0, tile.data, tile.name))
     return tuple(picked), crossed
 
@@ -225,6 +232,7 @@ def assemble_parallel(
             peak_kib=band.peak_kib,
             output_bytes=len(out),
             source_bytes=report.source_bytes,
+            input_tile_bytes=report.input_tile_bytes,
             metadata_policy=report.metadata_policy,
             metadata_bytes=report.metadata_bytes,
             metadata_kinds=report.metadata_kinds,
@@ -245,14 +253,17 @@ def assemble_parallel(
 
     # The metadata decision belongs to the parent: the workers assemble their bands
     # with no APP segment at all, so the heads splice cleanly and the output carries
-    # one copy, from the first tile in painter order.
-    carried = meta.select(meta.read(tile_list[0].data), metadata)
-    _crosscheck_exif_raster(carried, width, height, specs[0].name)
+    # one copy, from the first tile in painter order.  The read is the parent's own:
+    # a path is mapped for it and released right after.
+    first = specs[0]
+    with opened(tile_list[0].data, first.name, expected_bytes=first.source_bytes) as data:
+        carried = meta.select(meta.read(data), metadata)
+    _crosscheck_exif_raster(carried, width, height, first.name)
     if carried:
         LOGGER.info(
             "carrying %s from tile %s onto the joined output",
             meta.describe(carried),
-            specs[0].name,
+            first.name,
         )
 
     bands = split_bands(height, mcu[1], jobs)
@@ -305,9 +316,10 @@ def assemble_parallel(
         jobs,
         interval,
         markers,
-        sum(len(job.tiles[0].data) for job in jobs_for_bands),
+        sum(inputs.size_of(job.tiles[0].data) for job in jobs_for_bands),
         len(out),
     )
+    sizes = [inputs.size_of(tile.data) for tile in tile_list]
     return out, ParallelReport(
         jobs=jobs,
         canvas=(width, height),
@@ -319,7 +331,8 @@ def assemble_parallel(
         seconds=elapsed,
         peak_kib=max(report.peak_kib for _, report in results),
         output_bytes=len(out),
-        source_bytes=sum(len(tile.data) for tile in tile_list),
+        source_bytes=sum(sizes),
+        input_tile_bytes=max(sizes),
         metadata_policy=metadata,
         metadata_bytes=sum(segment.size for segment in carried),
         metadata_kinds=tuple(segment.kind for segment in carried),

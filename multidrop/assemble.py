@@ -22,9 +22,12 @@ segments are carried separately, from the first tile: see `jpeg/metadata.py`.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from . import inputs
 from .grid import (
     MAX_RESTART_INTERVAL,
     ComponentGeometry,
@@ -38,6 +41,7 @@ from .grid import (
 )
 from .jpeg import headers
 from .jpeg import metadata as meta
+from .jpeg.headers import ReadBuffer
 from .jpeg.libjpeg import BACKINGS, Canvas, CoefficientSource
 
 LOGGER = logging.getLogger("multidrop")
@@ -58,11 +62,16 @@ DEFAULT_BACKING = "library"
 
 @dataclass(frozen=True)
 class Tile:
-    """One input codestream and where it belongs on the canvas."""
+    """One input codestream and where it belongs on the canvas.
+
+    ``data`` is either the codestream itself or the path of the file holding it.  A
+    path is not read here and never held: it is mapped for one read at a time and
+    released again, which is what keeps the input out of the peak (ADR 007).
+    """
 
     x: int
     y: int
-    data: bytes
+    data: ReadBuffer | Path
     name: str = ""
 
 
@@ -78,6 +87,9 @@ class TileSpec:
     sampling: tuple[tuple[int, int], ...]
     quant_ids: tuple[int, ...]
     quant_tables: tuple[tuple[int, tuple[int, ...]], ...]
+    #: Size the input had when its headers were read; a path that no longer has it
+    #: is refused before a byte of the canvas is written.
+    source_bytes: int = 0
 
     @property
     def mcu(self) -> tuple[int, int]:
@@ -107,6 +119,9 @@ class Report:
     clipped: list[int] = field(default_factory=list)
     overlaps: list[tuple[int, int, Rect]] = field(default_factory=list)
     source_bytes: int = 0
+    #: The largest single input, which is what a path-backed run holds at its peak:
+    #: one tile mapped at a time, not the whole input resident (ADR 007).
+    input_tile_bytes: int = 0
     output_bytes: int = 0
     mapped_bytes: int = 0
     released_bytes: int = 0
@@ -119,7 +134,11 @@ def read_spec(tile: Tile) -> TileSpec:
     """Parse one tile's headers, refusing what the copy path cannot express."""
     name = tile.name or f"tile at ({tile.x}, {tile.y})"
     try:
-        image = headers.parse(tile.data)
+        with inputs.open_input(tile.data, name) as data:
+            image = headers.parse(data)
+            size = len(data)
+    except inputs.InputError as exc:
+        raise PlacementError(str(exc)) from exc
     except headers.JpegStructureError as exc:
         raise PlacementError(f"{name}: {exc}") from exc
     if image.lossless or image.differential:
@@ -138,7 +157,28 @@ def read_spec(tile: Tile) -> TileSpec:
         sampling=tuple((c.h_sampling, c.v_sampling) for c in image.components),
         quant_ids=tuple(c.quant_tbl_no for c in image.components),
         quant_tables=tuple(sorted(image.quant_tables.items())),
+        source_bytes=size,
     )
+
+
+@contextmanager
+def opened(
+    source: ReadBuffer | Path,
+    name: str,
+    *,
+    expected_bytes: int | None = None,
+) -> Iterator[ReadBuffer]:
+    """One readable buffer for one tile, phrased in the errors the caller expects.
+
+    Bytes come back as they are; a path is mapped for this read only.  An input
+    problem becomes a ``PlacementError``, which is how this module refuses anything
+    about the tiles it was handed.
+    """
+    try:
+        with inputs.open_input(source, name, expected_bytes=expected_bytes) as data:
+            yield data
+    except inputs.InputError as exc:
+        raise PlacementError(str(exc)) from exc
 
 
 def check_compatible(specs: Sequence[TileSpec]) -> None:
@@ -271,6 +311,13 @@ def assemble(
     which are the only metadata the output carries: ``"exif-xmp"`` keeps the Exif
     and XMP blocks, ``"all"`` keeps every APP and COM segment that tile has,
     ``"none"`` keeps none.  Payloads are copied verbatim, never merged.
+
+    A tile carries its codestream as ``bytes`` or as the ``Path`` of the file holding
+    it.  A path is opened once per read — headers, first tile's segments, canvas
+    opener, paste, write template — and released at the end of that read, so N tiles
+    on disk add one tile to the peak instead of N tiles of resident memory.  A tile
+    file whose size changed since its headers were read is refused before anything
+    is written.
     """
     if not 0 <= restart_interval <= MAX_RESTART_INTERVAL:
         raise PlacementError(
@@ -336,38 +383,47 @@ def assemble(
     # again straight away: what stays resident is the canvas plus one tile, never
     # one tile per input piled up.  The encoder needs a live codestream for its
     # tables, so the first tile is read once more when the canvas is written.
-    first_data = tile_list[0].data
-    carried = meta.select(meta.read(first_data), metadata)
-    report.metadata_policy = metadata
-    report.metadata_bytes = sum(segment.size for segment in carried)
-    report.metadata_kinds = tuple(segment.kind for segment in carried)
-    _crosscheck_exif_raster(carried, width, height, specs[0].name)
-    if carried:
-        LOGGER.info(
-            "carrying %s from tile %s onto the output", meta.describe(carried), specs[0].name
-        )
-    with CoefficientSource(
-        first_data, specs[0].name, max_mem=max_mem, backing=backing, window_bytes=memory_window
-    ) as opener:
-        _check_block_grid(opener, specs[0])
-        surface = Canvas(
-            opener,
-            width,
-            height,
-            pre_zero=True,
-            max_mem=max_mem,
-            backing=backing,
-            window_bytes=memory_window,
-        )
-    try:
-        for index, (rect, spec) in enumerate(zip(rects, specs, strict=True)):
-            with CoefficientSource(
-                tile_list[index].data,
-                spec.name,
+    # A path is mapped inside each of those reads and unmapped on the way out, so
+    # the input adds one tile to the peak, not the whole set of tiles.
+    first = specs[0]
+    first_source = tile_list[0].data
+    with opened(first_source, first.name, expected_bytes=first.source_bytes) as first_data:
+        carried = meta.select(meta.read(first_data), metadata)
+        report.metadata_policy = metadata
+        report.metadata_bytes = sum(segment.size for segment in carried)
+        report.metadata_kinds = tuple(segment.kind for segment in carried)
+        _crosscheck_exif_raster(carried, width, height, first.name)
+        if carried:
+            LOGGER.info(
+                "carrying %s from tile %s onto the output", meta.describe(carried), first.name
+            )
+        with CoefficientSource(
+            first_data, first.name, max_mem=max_mem, backing=backing, window_bytes=memory_window
+        ) as opener:
+            _check_block_grid(opener, first)
+            surface = Canvas(
+                opener,
+                width,
+                height,
+                pre_zero=True,
                 max_mem=max_mem,
                 backing=backing,
                 window_bytes=memory_window,
-            ) as source:
+            )
+    try:
+        for index, (rect, spec) in enumerate(zip(rects, specs, strict=True)):
+            # One read per tile: a path is mapped for the length of its paste and
+            # unmapped on the way out, so the tiles never pile up in memory.
+            with (
+                opened(tile_list[index].data, spec.name, expected_bytes=spec.source_bytes) as data,
+                CoefficientSource(
+                    data,
+                    spec.name,
+                    max_mem=max_mem,
+                    backing=backing,
+                    window_bytes=memory_window,
+                ) as source,
+            ):
                 _check_block_grid(source, spec)
                 for component, geometry in enumerate(source.components):
                     plan = plan_paste(
@@ -394,9 +450,12 @@ def assemble(
         # Read the memory counters before encoding: the compressor's teardown
         # releases the shared manager's arrays and zeroes its counters.
         stats = surface.mem_stats()
-        with CoefficientSource(
-            first_data, specs[0].name, max_mem=max_mem, backing=backing, window_bytes=memory_window
-        ) as template:
+        with (
+            opened(first_source, first.name, expected_bytes=first.source_bytes) as data,
+            CoefficientSource(
+                data, first.name, max_mem=max_mem, backing=backing, window_bytes=memory_window
+            ) as template,
+        ):
             out = surface.write(
                 template,
                 optimize_coding=optimize_coding,
@@ -412,13 +471,15 @@ def assemble(
     if stats:
         report.mapped_bytes, report.released_bytes = stats
     report.placements = rects
-    report.source_bytes = sum(len(tile.data) for tile in tile_list)
+    sizes = [inputs.size_of(tile.data) for tile in tile_list]
+    report.source_bytes = sum(sizes)
+    report.input_tile_bytes = max(sizes)
     report.output_bytes = len(out)
     return out, report
 
 
 def copy_codestream(
-    data: bytes,
+    data: ReadBuffer | Path,
     *,
     optimize_coding: bool = False,
     max_mem: int | None = DEFAULT_MAX_MEM,

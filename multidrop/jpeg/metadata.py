@@ -25,6 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from . import headers
+from .headers import ReadBuffer
 
 # Payload signatures, as they appear right after the segment length.
 JFIF_SIGNATURE = b"JFIF\x00"
@@ -141,12 +142,15 @@ def check_policy(name: str) -> str:
     return name
 
 
-def read(data: bytes) -> tuple[Segment, ...]:
+def read(data: ReadBuffer) -> tuple[Segment, ...]:
     """Every APPn and COM segment of a codestream, in source order.
 
     Payloads stay opaque; only the marker is looked at.  `headers.iter_markers` stops
     at the first EOI, so anything a tool appended after it is not read - which is
     also what every decoder sees.
+
+    A payload read out of a file mapping is a copy, as every slice of a mapping is:
+    carrying the segments therefore never keeps the tile's pages alive.
     """
     segments: list[Segment] = []
     for marker, _offset, payload in headers.iter_markers(data):

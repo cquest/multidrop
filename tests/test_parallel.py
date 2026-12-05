@@ -449,3 +449,33 @@ def test_the_corpus_grid_of_v6m_assembles_in_four_bands(corpus) -> None:
     assert sum(band.crossed for band in report.bands) > 0, "the cut must cross tile rows"
     assert_exact(source, out)
     assert_one_conform_scan(out, report, image.width, image.height)
+
+
+@needs_tools
+def test_band_workers_read_their_tiles_from_disk(fixtures, tmp_path) -> None:
+    """A band travels to its worker as placements and file names, not as tile bytes.
+
+    The job that crosses the process boundary is a list of ``Tile`` objects, so with
+    paths in it the parent never holds the tiles and each worker maps what it pastes,
+    one at a time.  The joined codestream is the same bytes either way, which is what
+    makes the memory claim safe to make: the copy does not depend on where the
+    coefficients came from.
+    """
+    path = fixtures["444.jpg"]
+    image = headers.parse(path.read_bytes())
+    tiles = band_tiles(path, 2, image)
+
+    on_disk = []
+    for index, tile in enumerate(tiles):
+        tile_path = tmp_path / f"band{index}.jpg"
+        tile_path.write_bytes(tile.data)
+        on_disk.append(Tile(tile.x, tile.y, tile_path, tile_path.name))
+
+    from_bytes, first = assemble_parallel(tiles, jobs=2)
+    from_paths, second = assemble_parallel(on_disk, jobs=2)
+
+    assert from_paths == from_bytes, "a path is the same codestream as its bytes"
+    assert second.input_tile_bytes == max(len(tile.data) for tile in tiles)
+    assert second.source_bytes == first.source_bytes == sum(len(tile.data) for tile in tiles)
+    assert_exact(path.read_bytes(), from_paths)
+    assert_one_conform_scan(from_paths, second, image.width, image.height)
