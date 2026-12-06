@@ -14,6 +14,7 @@ one SOS, one DRI, and restart markers counted exactly as the scan is walked.
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import jpegbuild
@@ -31,8 +32,13 @@ from multidrop.grid import (
 )
 from multidrop.jpeg import headers, libjpeg
 from multidrop.jpeg import metadata as meta
-from multidrop.parallel import _assemble_band, _Job, assemble_parallel
-from multidrop.splice import band_parts, splice
+from multidrop.parallel import (
+    _assemble_band,
+    _Job,
+    assemble_parallel,
+    assemble_parallel_to,
+)
+from multidrop.splice import SpliceError, band_parts, splice, splice_to
 
 needs_tools = pytest.mark.skipif(
     not have_tools("jpegtran", "djpeg", "cjpeg"), reason="libjpeg CLI tools are missing"
@@ -222,6 +228,75 @@ def test_the_splicer_refuses_a_band_it_cannot_join(fixtures) -> None:
         splice([band, band], canvas_height=2880, restart_interval=0, total_mcus=259200)
 
 
+@needs_tools
+def test_the_streamed_join_writes_the_same_bytes(tmp_path, fixtures) -> None:
+    """``splice_to`` hands the join to a descriptor piece by piece, byte for byte.
+
+    The point of the streaming join is that the parent never holds the joined
+    codestream beside the bands it came from, so the test fixes what it must not
+    change: the bytes, the injected segments, and the reported count.
+    """
+    path = fixtures["gray.jpg"]
+    bands = [
+        assemble(
+            [Tile(0, 0, crop(path, 5760, 1440, 0, y), f"half{index}")],
+            canvas=(5760, 1440),
+            restart_interval=64800,
+        )[0]
+        for index, y in enumerate((0, 1440))
+    ]
+    tags = (
+        meta.Segment(meta.KIND_EXIF, 0xE1, jpegbuild.exif_app1(5760, 1440)[4:]),
+        meta.Segment(meta.KIND_XMP, 0xE1, jpegbuild.xmp_app1()[4:]),
+    )
+    want = meta.insert(
+        splice(bands, canvas_height=2880, restart_interval=64800, total_mcus=259200),
+        tags,
+    )
+
+    target = tmp_path / "joined.jpg"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        written = splice_to(
+            fd,
+            bands,
+            canvas_height=2880,
+            restart_interval=64800,
+            total_mcus=259200,
+            inject=meta.encode(tags),
+        )
+    finally:
+        os.close(fd)
+
+    assert written == len(want) == target.stat().st_size
+    assert target.read_bytes() == want
+
+
+@needs_tools
+def test_the_streamed_join_refuses_before_writing_a_byte(tmp_path, fixtures) -> None:
+    """Every check runs before the first write: a refusal leaves nothing behind."""
+    path = fixtures["gray.jpg"]
+    band = assemble(
+        [Tile(0, 0, crop(path, 5760, 1440, 0, 0), "half")],
+        canvas=(5760, 1440),
+        restart_interval=64800,
+    )[0]
+    target = tmp_path / "refused.jpg"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with pytest.raises(SpliceError, match="restart interval"):
+            splice_to(
+                fd,
+                [band, band],
+                canvas_height=2880,
+                restart_interval=64801,
+                total_mcus=259200,
+            )
+    finally:
+        os.close(fd)
+    assert target.stat().st_size == 0
+
+
 # --------------------------------------------------------------------------- end to end
 
 
@@ -275,6 +350,25 @@ def test_two_bands_rebuild_the_source_exactly(fixtures, name: str) -> None:
     assert report.canvas == (image.width, image.height)
     assert_exact(source, out)
     assert_one_conform_scan(out, report, image.width, image.height)
+
+
+@pytest.mark.parametrize("name", ["gray.jpg", "444.jpg", "420.jpg", "restart.jpg"])
+@needs_tools
+def test_the_streamed_join_rebuilds_the_source_exactly(tmp_path, fixtures, name: str) -> None:
+    """The same join written onto a file keeps the exactness contract."""
+    path = fixtures[name]
+    source = path.read_bytes()
+    image = headers.parse(source)
+    tiles = band_tiles(path, 2, image)
+    target = tmp_path / "joined.jpg"
+
+    report = assemble_parallel_to(target, tiles, jobs=2)
+    joined = target.read_bytes()
+
+    assert report.jobs == 2 and len(report.bands) == 2
+    assert report.output_bytes == len(joined)
+    assert_exact(source, joined)
+    assert_one_conform_scan(joined, report, image.width, image.height)
 
 
 @needs_tools

@@ -73,6 +73,8 @@ int md_canvas_put_rows(md_ctx *self, int ci, unsigned int dst_row,
 int md_canvas_zero(md_ctx *self, int ci, unsigned int dst_row,
                    unsigned int nrows, unsigned int dst_col, unsigned int ncols);
 int md_canvas_write(md_ctx *self);
+int md_canvas_write_fd(md_ctx *self, int fd, const unsigned char *carry,
+                       size_t carry_len);
 int md_mem_stats(md_ctx *ctx, long long *mapped, long long *released);
 
 unsigned char *md_out_ptr(md_ctx *ctx);

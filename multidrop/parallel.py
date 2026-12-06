@@ -20,19 +20,21 @@ lock is needed anywhere: the peak is ``jobs`` times a band, never the canvas.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import inputs
 from .assemble import (
     DEFAULT_BACKING,
     DEFAULT_MAX_MEM,
     Tile,
+    _assemble,
     _canvas_size,
     _crosscheck_exif_raster,
-    assemble,
     check_compatible,
     opened,
     read_spec,
@@ -47,7 +49,7 @@ from .grid import (
 )
 from .jpeg import metadata as meta
 from .meminfo import peak_rss_kib
-from .splice import splice
+from .splice import splice, splice_to
 
 LOGGER = logging.getLogger("multidrop")
 
@@ -109,7 +111,7 @@ def _assemble_band(job: _Job) -> tuple[bytes, BandReport]:
     """Worker side: assemble one band, and report what it cost."""
     band = job.band
     started = time.perf_counter()
-    out, report = assemble(
+    out, report = _assemble(
         job.tiles,
         canvas=(job.canvas_width, band.height),
         backing=job.backing,
@@ -179,6 +181,55 @@ def assemble_parallel(
 ) -> tuple[bytes, ParallelReport]:
     """Assemble in ``jobs`` bands and join them into one codestream.
 
+    The joined codestream is returned.  :func:`assemble_parallel_to` writes the
+    same bytes onto a file and keeps the joined copy out of memory.
+    """
+    out, report = _assemble_parallel(
+        tiles,
+        jobs=jobs,
+        canvas=canvas,
+        optimize_coding=optimize_coding,
+        max_mem=max_mem,
+        backing=backing,
+        memory_window=memory_window,
+        metadata=metadata,
+    )
+    assert out is not None
+    return out, report
+
+
+def assemble_parallel_to(
+    output: Path, tiles: Iterable[Tile], *, jobs: int, **options
+) -> ParallelReport:
+    """Assemble in bands onto an open file, returning the report.
+
+    The join is written into the file as it is assembled: what is resident is one
+    band payload at a time, not the joined codestream beside the bands it came
+    from.  The file is opened truncated, so a run refused part way leaves a
+    partial file: write to a sibling name and rename to get all or nothing.
+    """
+    fd = os.open(os.fspath(output), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        _, report = _assemble_parallel(tiles, jobs=jobs, out_fd=fd, **options)
+    finally:
+        os.close(fd)
+    return report
+
+
+def _assemble_parallel(
+    tiles: Iterable[Tile],
+    *,
+    jobs: int,
+    canvas: tuple[int, int] | None = None,
+    optimize_coding: bool = False,
+    max_mem: int | None = DEFAULT_MAX_MEM,
+    backing: str = DEFAULT_BACKING,
+    memory_window: int | None = None,
+    metadata: str = meta.DEFAULT_POLICY,
+    out_fd: int | None = None,
+) -> tuple[bytes | None, ParallelReport]:
+    """Assemble in ``jobs`` bands and join them into one codestream.
+
     ``jobs == 1`` is the single pass of :func:`multidrop.assemble`, byte for
     byte, and is what the default stays on.  ``optimize_coding`` is refused
     here by the caller, not silently ignored: each band would optimize its own
@@ -187,6 +238,11 @@ def assemble_parallel(
     ``metadata`` follows the same policy as the single pass, and it is applied to
     the joined codestream: the segments are taken from the first tile of the whole
     set and inserted once, after the splice, never inside a band.
+
+    ``out_fd`` is an already open descriptor.  The join is then written onto it,
+    one band payload at a time, and the returned codestream is ``None``.  The
+    carried segments go in right after ``SOI``, which is where ``meta.insert``
+    puts them, so both paths write the same bytes.
     """
     if optimize_coding:
         raise PlacementError(
@@ -199,13 +255,14 @@ def assemble_parallel(
         raise PlacementError(str(exc)) from exc
     if jobs == 1:
         started = time.perf_counter()
-        out, report = assemble(
+        out, report = _assemble(
             tiles,
             canvas=canvas,
             backing=backing,
             memory_window=memory_window,
             max_mem=max_mem,
             metadata=metadata,
+            out_fd=out_fd,
         )
         band = BandReport(
             index=0,
@@ -218,7 +275,7 @@ def assemble_parallel(
             peak_kib=peak_rss_kib(),
             mapped_bytes=report.mapped_bytes,
             released_bytes=report.released_bytes,
-            output_bytes=len(out),
+            output_bytes=report.output_bytes,
         )
         return out, ParallelReport(
             jobs=1,
@@ -230,7 +287,7 @@ def assemble_parallel(
             bands=(band,),
             seconds=band.seconds,
             peak_kib=band.peak_kib,
-            output_bytes=len(out),
+            output_bytes=report.output_bytes,
             source_bytes=report.source_bytes,
             input_tile_bytes=report.input_tile_bytes,
             metadata_policy=report.metadata_policy,
@@ -303,21 +360,36 @@ def assemble_parallel(
         results = list(pool.map(_assemble_band, jobs_for_bands))
     elapsed = time.perf_counter() - started
 
-    out = splice(
-        [codestream for codestream, _ in results],
-        canvas_height=height,
-        restart_interval=interval,
-        total_mcus=mcus,
-    )
-    out = meta.insert(out, carried)
+    streams = [codestream for codestream, _ in results]
     markers = mcus // interval - 1
+    if out_fd is None:
+        out = splice(
+            streams,
+            canvas_height=height,
+            restart_interval=interval,
+            total_mcus=mcus,
+        )
+        out = meta.insert(out, carried)
+        written = len(out)
+    else:
+        # The join goes straight onto the descriptor: the parent never holds the
+        # joined codestream, only the band payloads the workers sent back.
+        out = None
+        written = splice_to(
+            out_fd,
+            streams,
+            canvas_height=height,
+            restart_interval=interval,
+            total_mcus=mcus,
+            inject=meta.encode(carried),
+        )
     LOGGER.info(
         "joined %d bands: interval %d MCUs, %d restart markers, %d -> %d bytes",
         jobs,
         interval,
         markers,
         sum(inputs.size_of(job.tiles[0].data) for job in jobs_for_bands),
-        len(out),
+        written,
     )
     sizes = [inputs.size_of(tile.data) for tile in tile_list]
     return out, ParallelReport(
@@ -330,7 +402,7 @@ def assemble_parallel(
         bands=tuple(report for _, report in results),
         seconds=elapsed,
         peak_kib=max(report.peak_kib for _, report in results),
-        output_bytes=len(out),
+        output_bytes=written,
         source_bytes=sum(sizes),
         input_tile_bytes=max(sizes),
         metadata_policy=metadata,

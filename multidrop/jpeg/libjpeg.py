@@ -532,6 +532,37 @@ class Canvas:
         size = int(self._lib.md_out_len(self._ctx))
         return bytes(self._ffi.buffer(self._lib.md_out_ptr(self._ctx), size))
 
+    def write_to(
+        self,
+        fd: int,
+        template: CoefficientSource,
+        *,
+        optimize_coding: bool = False,
+        restart_interval: int = 0,
+        inject: bytes = b"",
+    ) -> int:
+        """Encode the canvas straight onto ``fd`` and return the byte count.
+
+        The codestream is written as the encoder produces it, so nothing of it
+        stays in memory: the peak of the write is one output buffer, not the
+        file.  ``inject`` is carried bytes to place right after ``SOI`` — the
+        APP and COM segments of the first tile — and may be empty.
+        """
+        code = self._lib.md_canvas_write_begin(
+            self._ctx,
+            template._ctx,
+            1 if optimize_coding else 0,
+            0,
+            restart_interval,
+        )
+        if code != 0:
+            self._raise(f"cannot start the destination image (code {code})")
+        carry = self._ffi.new("unsigned char[]", inject) if inject else self._ffi.NULL
+        code = self._lib.md_canvas_write_fd(self._ctx, fd, carry, len(inject))
+        if code != 0:
+            self._raise(f"cannot write the destination image (code {code})")
+        return int(self._lib.md_out_len(self._ctx))
+
     def _raise(self, what: str) -> None:
         message = self._ffi.string(self._lib.md_last_error(self._ctx)).decode("utf-8", "replace")
         raise LibjpegError(f"{self.name}: {what}: {message}" if message else f"{self.name}: {what}")

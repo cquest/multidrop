@@ -29,14 +29,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import inputs
-from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble
+from .assemble import DEFAULT_BACKING, PlacementError, Tile, assemble_to
 from .grid import BAND_COUNTS, blocks_for
 from .jpeg import headers
 from .jpeg import metadata as meta
 from .jpeg.libjpeg import BACKINGS, LibjpegError
 from .meminfo import peak_rss_kib
 from .naming import NamingError, is_tile, outside_grid, placed_tiles
-from .parallel import ParallelReport, assemble_parallel
+from .parallel import ParallelReport, assemble_parallel_to
 
 LOGGER = logging.getLogger("multidrop")
 
@@ -256,7 +256,7 @@ def _add_assemble_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) -> dict:
+def _report_payload(tiles: Sequence[Tile], report, peak_kib: int) -> dict:
     return {
         "jobs": 1,
         "tiles": len(tiles),
@@ -269,7 +269,7 @@ def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) ->
         ],
         "source_bytes": report.source_bytes,
         "input_tile_bytes": report.input_tile_bytes,
-        "output_bytes": len(out),
+        "output_bytes": report.output_bytes,
         "metadata": {
             "policy": report.metadata_policy,
             "bytes": report.metadata_bytes,
@@ -281,9 +281,7 @@ def _report_payload(tiles: Sequence[Tile], out: bytes, report, peak_kib: int) ->
     }
 
 
-def _parallel_payload(
-    tiles: Sequence[Tile], out: bytes, run: ParallelReport, peak_kib: int
-) -> dict:
+def _parallel_payload(tiles: Sequence[Tile], run: ParallelReport, peak_kib: int) -> dict:
     return {
         "jobs": run.jobs,
         "tiles": len(tiles),
@@ -310,7 +308,7 @@ def _parallel_payload(
         ],
         "source_bytes": run.source_bytes,
         "input_tile_bytes": run.input_tile_bytes,
-        "output_bytes": len(out),
+        "output_bytes": run.output_bytes,
         "metadata": {
             "policy": run.metadata_policy,
             "bytes": run.metadata_bytes,
@@ -378,28 +376,41 @@ def command_assemble(args: argparse.Namespace) -> int:
     window = (args.window << 20) if args.window else None
 
     started = time.perf_counter()
-    if args.jobs == 1:
-        out, report = assemble(
-            tiles,
-            canvas=args.canvas,
-            optimize_coding=args.optimize,
-            backing=args.backing,
-            memory_window=window,
-            metadata=args.metadata,
-        )
-        payload = _report_payload(tiles, out, report, peak_rss_kib())
-    else:
-        out, run = assemble_parallel(
-            tiles,
-            jobs=args.jobs,
-            canvas=args.canvas,
-            backing=args.backing,
-            memory_window=window,
-            metadata=args.metadata,
-        )
-        payload = _parallel_payload(tiles, out, run, peak_rss_kib())
-    payload["seconds"] = round(time.perf_counter() - started, 3)
-    args.output.write_bytes(out)
+    # The codestream goes to a sibling name and is moved into place only once it
+    # is whole: a run refused part way, or stopped by a write error, leaves
+    # neither an output file nor a half file where a codestream was expected.
+    staging = args.output.with_name(f"{args.output.name}.multidrop.part")
+    complete = False
+    try:
+        if args.jobs == 1:
+            report = assemble_to(
+                staging,
+                tiles,
+                canvas=args.canvas,
+                optimize_coding=args.optimize,
+                backing=args.backing,
+                memory_window=window,
+                metadata=args.metadata,
+            )
+            payload = _report_payload(tiles, report, peak_rss_kib())
+        else:
+            run = assemble_parallel_to(
+                staging,
+                tiles,
+                jobs=args.jobs,
+                canvas=args.canvas,
+                backing=args.backing,
+                memory_window=window,
+                metadata=args.metadata,
+            )
+            payload = _parallel_payload(tiles, run, peak_rss_kib())
+        payload["seconds"] = round(time.perf_counter() - started, 3)
+        payload["streamed"] = True
+        staging.replace(args.output)
+        complete = True
+    finally:
+        if not complete:
+            staging.unlink(missing_ok=True)
 
     if args.report is not None:
         args.report.write_text(json.dumps(payload, indent=2))

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <jconfig.h>
 #include <jpeglib.h>
@@ -639,20 +640,133 @@ int md_canvas_zero(md_ctx *self, int ci, unsigned int dst_row, unsigned int nrow
   return 0;
 }
 
-/* Emit the tables and the entropy-coded scan, then keep the bytes. */
-int md_canvas_write(md_ctx *self)
+/*
+ * Writing the codestream to a file descriptor instead of a memory buffer.
+ *
+ * `jpeg_mem_dest` is convenient, but it keeps the whole codestream resident
+ * until the caller has copied it out, so the peak of a run carries the output on
+ * top of the canvas.  The manager below is the same shape as the library's own
+ * `jpeg_stdio_dest` -- `init_destination`, `empty_output_buffer`,
+ * `term_destination` over one fixed buffer -- with an unbuffered `write(2)`
+ * behind it: the bytes leave as the encoder produces them and none of the stream
+ * stays in memory.  It also uses no API the v6b build hides, unlike
+ * `jpeg_mem_dest`, so the streamed path works on both ABIs.
+ *
+ * `carry` is a block of already-encoded segments, the APP and COM segments of the
+ * first tile, that belongs right after `SOI`.  The encoder writes `SOI` as the
+ * first two bytes of the stream and its tables straight after them, so the
+ * injection happens on the first block handed to the file: `SOI`, the carried
+ * segments, then everything else.  The entropy bytes are untouched, which is what
+ * keeps the two write paths byte-compatible for the band splice.
+ */
+#define MD_OUTPUT_BUFFER_SIZE 16384
+
+typedef struct md_dest_mgr {
+  struct jpeg_destination_mgr pub; /* public fields, must stay first */
+  int fd;
+  unsigned char *buffer;
+  size_t bytes;                 /* bytes that reached the descriptor */
+  const unsigned char *carry;   /* segments to inject after SOI, may be NULL */
+  size_t carry_len;
+  int carried;                  /* the injection has happened */
+  int failed;                   /* errno of the failed write, 0 while fine */
+} md_dest_mgr, *md_dest_ptr;
+
+/* Record why the write stopped and raise it as a library error: our error
+ * manager longjmps back to the setjmp of the write call, which turns the code
+ * into a message the Python layer reports. */
+static void md_dest_fail(j_compress_ptr cinfo, md_dest_ptr dest, int code)
+{
+  dest->failed = code;
+  ERREXIT(cinfo, JERR_FILE_WRITE);
+}
+
+/* One write(2) loop.  A short write is a partial buffer and is resumed; EINTR is
+ * retried; anything else is a real error. */
+static void md_dest_write(j_compress_ptr cinfo, md_dest_ptr dest,
+                          const unsigned char *data, size_t count)
+{
+  while (count > 0) {
+    ssize_t done = write(dest->fd, data, count);
+    if (done > 0) {
+      dest->bytes += (size_t)done;
+      data += (size_t)done;
+      count -= (size_t)done;
+      continue;
+    }
+    if (done < 0 && errno == EINTR)
+      continue;
+    md_dest_fail(cinfo, dest, done < 0 ? errno : EIO);
+    return; /* not reached: ERREXIT does not return */
+  }
+}
+
+/* Hand one block of the codestream to the descriptor, injecting the carried
+ * segments between the `SOI` bytes and the tables on the first block. */
+static void md_dest_emit(j_compress_ptr cinfo, md_dest_ptr dest,
+                         const unsigned char *data, size_t count)
+{
+  size_t head = 0;
+
+  if (!dest->carried) {
+    dest->carried = 1;
+    if (dest->carry != NULL && dest->carry_len > 0) {
+      if (count < 2 || data[0] != 0xFF || data[1] != 0xD8)
+        md_dest_fail(cinfo, dest, EPROTO);
+      head = 2;
+      md_dest_write(cinfo, dest, data, head);
+      md_dest_write(cinfo, dest, dest->carry, dest->carry_len);
+    }
+  }
+  md_dest_write(cinfo, dest, data + head, count - head);
+}
+
+static void md_dest_init(j_compress_ptr cinfo)
+{
+  md_dest_ptr dest = (md_dest_ptr)cinfo->dest;
+
+  dest->pub.next_output_byte = dest->buffer;
+  dest->pub.free_in_buffer = MD_OUTPUT_BUFFER_SIZE;
+}
+
+static boolean md_dest_empty(j_compress_ptr cinfo)
+{
+  md_dest_ptr dest = (md_dest_ptr)cinfo->dest;
+
+  md_dest_emit(cinfo, dest, dest->buffer, MD_OUTPUT_BUFFER_SIZE);
+  dest->pub.next_output_byte = dest->buffer;
+  dest->pub.free_in_buffer = MD_OUTPUT_BUFFER_SIZE;
+  return TRUE;
+}
+
+/* Nothing to close: `jpeg_finish_compress` writes the `EOI` of a single-scan
+ * codestream itself, right after calling this.  Only the tail of the buffer is
+ * ours to hand over. */
+static void md_dest_term(j_compress_ptr cinfo)
+{
+  md_dest_ptr dest = (md_dest_ptr)cinfo->dest;
+  size_t used = MD_OUTPUT_BUFFER_SIZE - dest->pub.free_in_buffer;
+
+  if (used > 0)
+    md_dest_emit(cinfo, dest, dest->buffer, used);
+}
+
+/* Undo the compressor half of a write, whichever destination took it. */
+static void md_canvas_teardown(md_ctx *self)
+{
+  jpeg_destroy_compress(&self->dst);
+  self->writing = 0;
+  self->canvas = NULL;
+}
+
+/*
+ * The part both write paths share: emit the tables and the entropy-coded scan
+ * through whichever destination is installed, then check the block grid the
+ * compressor derived.  The caller must have armed the error jump.
+ */
+static int md_canvas_emit(md_ctx *self)
 {
   int ci;
-
-  if (!self->writing || self->canvas == NULL)
-    return -1;
-
-  if (setjmp(self->err.jump)) {
-    jpeg_destroy_compress(&self->dst);
-    self->writing = 0;
-    self->canvas = NULL;
-    return -1;
-  }
 
   jpeg_write_coefficients(&self->dst, self->canvas);
 
@@ -664,14 +778,32 @@ int md_canvas_write(md_ctx *self)
         self->dst.comp_info[ci].height_in_blocks != self->canvas_h[ci]) {
       strcpy(self->message,
              "the encoder block grid does not match the canvas grid");
-      jpeg_destroy_compress(&self->dst);
-      self->writing = 0;
-      self->canvas = NULL;
       return -4;
     }
   }
 
   jpeg_finish_compress(&self->dst);
+  return 0;
+}
+
+/* Emit the tables and the entropy-coded scan, then keep the bytes. */
+int md_canvas_write(md_ctx *self)
+{
+  int code;
+
+  if (!self->writing || self->canvas == NULL)
+    return -1;
+
+  if (setjmp(self->err.jump)) {
+    md_canvas_teardown(self);
+    return -1;
+  }
+
+  code = md_canvas_emit(self);
+  if (code != 0) {
+    md_canvas_teardown(self);
+    return code;
+  }
 
   /* The destination buffer belongs to the compress object's pool, so take our
    * own copy before the object goes away. */
@@ -682,17 +814,71 @@ int md_canvas_write(md_ctx *self)
     self->outbuf = (unsigned char *)malloc(self->lib_bytes);
     if (self->outbuf == NULL) {
       strcpy(self->message, "out of memory keeping the encoded stream");
-      jpeg_destroy_compress(&self->dst);
-      self->writing = 0;
-      self->canvas = NULL;
+      md_canvas_teardown(self);
       return -3;
     }
     memcpy(self->outbuf, self->lib_out, self->lib_bytes);
     self->outlen = (size_t)self->lib_bytes;
   }
-  jpeg_destroy_compress(&self->dst);
-  self->writing = 0;
-  self->canvas = NULL;
+  md_canvas_teardown(self);
+  return 0;
+}
+
+/*
+ * Emit the same bytes onto an open descriptor, as the encoder produces them.
+ * Nothing is kept: `md_out_len` reports the count that reached the descriptor and
+ * `md_out_ptr` stays NULL.  `carry` is the block to inject after `SOI`, possibly
+ * empty.  Returns 0, or a negative code with the reason in the last error.
+ */
+int md_canvas_write_fd(md_ctx *self, int fd, const unsigned char *carry,
+                       size_t carry_len)
+{
+  md_dest_mgr stream;
+  int code;
+
+  if (!self->writing || self->canvas == NULL)
+    return -1;
+
+  memset(&stream, 0, sizeof(stream));
+  stream.fd = fd;
+  stream.carry = (carry_len > 0) ? carry : NULL;
+  stream.carry_len = carry_len;
+  stream.buffer = (unsigned char *)malloc(MD_OUTPUT_BUFFER_SIZE);
+  if (stream.buffer == NULL) {
+    strcpy(self->message, "out of memory for the output buffer");
+    return -3;
+  }
+  stream.pub.init_destination = md_dest_init;
+  stream.pub.empty_output_buffer = md_dest_empty;
+  stream.pub.term_destination = md_dest_term;
+  /* md_canvas_write_begin installed the memory destination; this replaces it
+   * before jpeg_write_coefficients runs init_destination, so the memory manager
+   * never sees a byte. */
+  self->dst.dest = &stream.pub;
+
+  if (setjmp(self->err.jump)) {
+    if (stream.failed == EPROTO)
+      snprintf(self->message, sizeof(self->message),
+               "the encoder did not begin the codestream with SOI");
+    else if (stream.failed != 0)
+      snprintf(self->message, sizeof(self->message),
+               "cannot write the codestream: %s", strerror(stream.failed));
+    free(stream.buffer);
+    md_canvas_teardown(self);
+    return -1;
+  }
+
+  code = md_canvas_emit(self);
+  free(stream.buffer);
+  if (code != 0) {
+    md_canvas_teardown(self);
+    return code;
+  }
+
+  free(self->outbuf);
+  self->outbuf = NULL;
+  self->outlen = stream.bytes;
+  md_canvas_teardown(self);
   return 0;
 }
 

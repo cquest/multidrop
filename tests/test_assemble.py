@@ -8,6 +8,7 @@ source coefficients exactly.
 from __future__ import annotations
 
 import mmap
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -690,3 +691,206 @@ def test_a_path_backed_grid_keeps_its_input_out_of_the_peak(v6m_grid):
     assert peaks["path"] < peaks["bytes"], peaks
     # The tiles weigh 16.2 MiB; a third of that is the smallest claim worth a guard.
     assert peaks["bytes"] - peaks["path"] >= 5, peaks
+
+
+# ------------------------------------------------------ streamed destination (ADR 008)
+
+
+@needs_tools
+def test_the_streamed_write_gives_the_same_codestream(corpus, tmp_path) -> None:
+    """A descriptor destination is another pipe, not another encoder.
+
+    `assemble_to` hands the compressor a descriptor and one 16 KiB buffer, so the
+    scan reaches the file through `empty_output_buffer` and `term_destination`
+    instead of a memory buffer the caller copies out.  What arrives must still be
+    the bytes the memory path returns: gopromax1.jpg's Exif and XMP are injected
+    after `SOI` by the C side on this path, where `meta.insert` does it in Python
+    on that one.
+    """
+    tiles = [Tile(0, 0, corpus[0].read_bytes(), "source")]
+    in_memory, memory_report = multidrop.assemble(tiles)
+
+    target = tmp_path / "streamed.jpg"
+    streamed_report = multidrop.assemble_to(target, tiles)
+    on_disk = target.read_bytes()
+
+    assert on_disk == in_memory
+    assert streamed_report.output_bytes == memory_report.output_bytes == len(in_memory)
+    carried_on_disk = carried_no_jfif(on_disk)
+    assert carried_on_disk == carried_no_jfif(in_memory)
+    assert carried_on_disk, "the corpus file is expected to carry Exif and XMP"
+
+
+@needs_tools
+def test_a_stream_under_the_write_buffer_is_still_closed_out(fixtures, tmp_path) -> None:
+    """A codestream smaller than the output buffer never fills it.
+
+    The destination manager flushes when the buffer fills and hands over the rest
+    when the encoder is done.  A 64x64 crop is under a kilobyte, so everything
+    goes out in that last flush: the point to pin is that the `EOI` belongs to
+    `jpeg_finish_compress`, so the destination manager must not add one of its own.
+    """
+    small = meta.insert(
+        crop(fixtures["gray.jpg"], 64, 64, 0, 0),
+        (meta.Segment(meta.KIND_EXIF, 0xE1, jpegbuild.exif_app1(64, 64)[4:]),),
+    )
+    assert len(small) < 16 << 10, len(small)
+
+    in_memory, memory_report = multidrop.assemble([Tile(0, 0, small, "small")])
+    assert len(in_memory) < 16 << 10, len(in_memory)
+
+    target = tmp_path / "small.jpg"
+    streamed_report = multidrop.assemble_to(target, [Tile(0, 0, small, "small")])
+    on_disk = target.read_bytes()
+
+    assert on_disk == in_memory
+    assert on_disk[-2:] == b"\xff\xd9"
+    assert headers.parse(on_disk).scans == 1
+    assert streamed_report.metadata_bytes == memory_report.metadata_bytes > 0
+
+
+STREAM_PROBE = '''
+"""Write the v6m.jpg halves to memory or to a descriptor, then report the peak.
+
+The peak is measured in a child because VmHWM is a process high-water mark, and
+the mode is an argument so the two runs are the same encode through the only
+difference that matters: where the codestream goes.
+"""
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from multidrop import Tile, assemble, assemble_to
+
+source, backing, window, mode, output = (
+    sys.argv[2],
+    sys.argv[3],
+    int(sys.argv[4]),
+    sys.argv[5],
+    sys.argv[6],
+)
+
+
+def crop(width, height, x, y):
+    done = subprocess.run(
+        ["jpegtran", "-crop", f"{width}x{height}+{x}+{y}", "-copy", "none", source],
+        capture_output=True,
+        check=True,
+    )
+    return done.stdout
+
+
+tiles = [
+    Tile(0, 0, crop(6504, 6500, 0, 0), "left"),
+    Tile(6504, 0, crop(6496, 6500, 6504, 0), "right"),
+]
+window_bytes = (window << 20) if window else None
+if mode == "memory":
+    codestream, _ = assemble(
+        tiles, canvas=(13000, 6500), backing=backing, memory_window=window_bytes
+    )
+    print(len(codestream), file=sys.stderr)
+else:
+    assemble_to(
+        output, tiles, canvas=(13000, 6500), backing=backing, memory_window=window_bytes
+    )
+status = open("/proc/self/status").read()
+print(int(status.split("VmHWM:")[1].split()[0]) // 1024)
+'''
+
+
+@needs_tools
+def test_the_streamed_write_keeps_the_output_out_of_the_peak(corpus, tmp_path) -> None:
+    """What the peak carries is the canvas, not the codestream.
+
+    v6m.jpg halves on a file-backed canvas with an 8 MiB window: the memory
+    destination keeps the whole scan in a buffer the library grows, and the old
+    path copied that buffer once more, so the run peaked 31 MiB higher than the
+    same encode written straight to a descriptor (132 MiB against 101 MiB on the
+    32-tile grid).  The guard is a fraction of the output, 16.9 MiB here: the term
+    must not come back.
+    """
+    path = next((p for p in corpus if p.name == "v6m.jpg"), None)
+    if path is None:
+        pytest.skip("v6m.jpg is not in the corpus")
+
+    root = Path(__file__).resolve().parents[1]
+    peaks = {}
+    for mode in ("memory", "file"):
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                STREAM_PROBE,
+                str(root),
+                str(path),
+                "file",
+                "8",
+                mode,
+                str(tmp_path / "streamed.jpg"),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        peaks[mode] = int(probe.stdout.strip())
+
+    assert peaks["file"] < peaks["memory"], peaks
+    assert peaks["memory"] - peaks["file"] >= 8, peaks
+
+
+# ------------------------------------------------ the memory manager's pool teardown
+
+
+PERTURB_PROBE = '''
+"""Assemble one file-backed canvas and print a digest of the codestream.
+
+Run as a child so the allocator's settings belong to this assembly alone:
+MALLOC_PERTURB_ is a process-wide knob and the rest of the session has its own
+idea of what the heap should look like.
+"""
+import hashlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from multidrop import Tile, assemble
+
+data = open(sys.argv[2], "rb").read()
+out, _ = assemble([Tile(0, 0, data, "source")], backing="file", memory_window=8 << 20)
+print(hashlib.md5(out).hexdigest(), len(out))
+'''
+
+
+@needs_tools
+def test_freeing_a_pool_does_not_walk_its_freed_chunks(corpus) -> None:
+    """A pool's virtual arrays are released before its chunks are freed.
+
+    Their control blocks are bump-allocated out of those very chunks, so freeing
+    the chunks first and walking the list afterwards reads ``v->next``,
+    ``v->pool_id``, ``v->map`` and ``v->fd`` out of memory that ``free()`` may
+    already have recycled, and ``md_virt_release`` writes two of them.  On glibc
+    a freed chunk usually keeps its payload, which is why the wrong order passed
+    every test for as long as it ran; ``MALLOC_PERTURB_`` fills every freed
+    block, so it cannot pass by luck and the run dies on the spot.
+    """
+    path = next((p for p in corpus if p.name == "v6m.jpg"), None)
+    if path is None:
+        pytest.skip("v6m.jpg is not in the corpus")
+
+    root = Path(__file__).resolve().parents[1]
+    runs = {}
+    for label, perturb in (("plain", None), ("perturbed", "165")):
+        env = dict(os.environ)
+        if perturb is not None:
+            env["MALLOC_PERTURB_"] = perturb
+        probe = subprocess.run(
+            [sys.executable, "-c", PERTURB_PROBE, str(root), str(path)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert probe.returncode == 0, (label, probe.returncode, probe.stderr[-2000:])
+        runs[label] = probe.stdout.split()
+
+    assert runs["perturbed"] == runs["plain"], runs
+    assert int(runs["perturbed"][1]) > 0, runs

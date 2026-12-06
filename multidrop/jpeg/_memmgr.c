@@ -464,6 +464,19 @@ static void md_free_pool(j_common_ptr cinfo, int pool_id)
 
   if (pool_id < 0 || pool_id >= MD_POOL_COUNT)
     return;
+  /* The standard manager drops the virtual arrays of a freed pool too, and
+   * jpeg_finish_compress frees JPOOL_IMAGE: matching that is what closes the
+   * backing files.  Their control blocks are bump-allocated out of this very
+   * pool (md_request_virt), so they must be released while the chunks are
+   * still alive: freeing the chunks first and walking afterwards reads
+   * v->next, v->pool_id, v->map and v->fd out of memory that free() may have
+   * already recycled, and md_virt_release writes to v->map and v->fd as well.
+   * md_self_destruct below keeps the same order for the same reason. */
+  for (v = m->virts; v != NULL; v = next) {
+    next = v->next;
+    if (v->pool_id == pool_id)
+      md_virt_release(m, v);
+  }
   chunk = m->chunks[pool_id];
   while (chunk != NULL) {
     md_chunk *next = chunk->next;
@@ -480,14 +493,6 @@ static void md_free_pool(j_common_ptr cinfo, int pool_id)
     large = next;
   }
   m->larges[pool_id] = NULL;
-  /* The standard manager drops the virtual arrays of a freed pool too, and
-   * jpeg_finish_compress frees JPOOL_IMAGE: matching that is what closes the
-   * backing files. */
-  for (v = m->virts; v != NULL; v = next) {
-    next = v->next;
-    if (v->pool_id == pool_id)
-      md_virt_release(m, v);
-  }
 }
 
 static void md_self_destruct(j_common_ptr cinfo)

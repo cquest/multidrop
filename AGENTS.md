@@ -120,6 +120,15 @@ Standalone library
   before a byte of the canvas is written. The pair was measured on that grid in a clean
   process holding its own output (the 590/127 MiB figures above come from the CLI run,
   which writes it to a file instead). ADR 007.
+* **The output codestream is no longer a term of the peak.** `md_canvas_write_fd()` installs a
+  destination manager over `write(2)` with one 16 KiB buffer, so the encoder's bytes leave as
+  they are produced; `jpeg_mem_dest` used to keep the whole codestream resident, and the shim
+  copied it a second time before the compressor went away. Measured through the CLI on that same
+  32-tile grid with `--backing file --window 8`: **101 MiB** against **132 MiB** with the memory
+  destination — the 31 MiB is the 16 948 551-byte output twice — at the same 1.6 s and byte for
+  byte the same file. `assemble()` still returns `bytes`, because that is the oracle the equality
+  tests compare against; `assemble_to()` is the streamed call and `splice_to()` its join
+  counterpart. ADR 008.
 * **`mem->max_memory_to_use` does NOT bound memory on this library.** The distribution
   build of libjpeg-turbo has no virtual-array backing store: `jmemnobs.c` answers
   `jopen_backing_store()` with `ERREXIT("Backing store not supported")` (libtiff's
@@ -173,7 +182,20 @@ A `Tile` carries its codestream as `bytes` or as the `Path` of the file holding 
 mapped for one read at a time and released again, which is what keeps the input out of the peak.
 `Report` carries `canvas`, `mcu`, `placements`, `overlaps`, `source_bytes`,
 `input_tile_bytes`, `output_bytes`, `metadata_policy`/`metadata_bytes`/`metadata_kinds`, and for
-a file-backed run `mapped_bytes`/`released_bytes` from the memory manager. Layers:
+a file-backed run `mapped_bytes`/`released_bytes` from the memory manager.
+
+```python
+report = assemble_to("out.jpg", tiles, ...)          # or an open fd, or Path
+report = assemble_parallel_to("out.jpg", tiles, jobs=4)
+written = splice_to(fd, band_codestreams, canvas_height=..., restart_interval=...,
+                     total_mcus=..., inject=segments_bytes)
+```
+
+Those three are the streamed forms: the codestream is written as the encoder makes it (or as
+the join walks the band payloads), so only the report comes back, `output_bytes` counts bytes
+that reached the descriptor, and a large output costs 16 KiB of memory instead of its own size.
+The bytes are identical to what `assemble()` and `assemble_parallel()` return — the destination
+is the only difference, and the tests hold both paths to that. ADR 008.  Layers:
 `jpeg/headers.py`, `jpeg/metadata.py` and `inputs.py` (pure Python) → `jpeg/libjpeg.py`
 (`CoefficientSource`, `Canvas`, `LibjpegError`, `abi_probe`) → `grid.py` (pure-Python
 rect→block math: `blocks_for`, `plan_paste`, `nearest_aligned`,
@@ -198,6 +220,7 @@ docs/decisions/           001-one-canvas-sized-from-the-output-raster.md
                           005-band-parallel-assembly.md
                           006-metadata-from-the-first-tile.md
                           007-input-window-mapped-tiles.md
+                          008-streamed-output-destination.md
 multidrop/
   __init__.py  grid.py  inputs.py  assemble.py  parallel.py  splice.py  meminfo.py
   naming.py  cli.py
@@ -311,6 +334,12 @@ corpus files were refreshed (the new `gopromax1.JPG` is 3.59 MB, carries restart
 is coded with optimized Huffman tables); `instax4.jpg` and `v6m.jpg` are unchanged files.
 ADR 005.
 
+That `peak` column is the highest *worker* RSS, so it predates ADR 008: what the streamed
+destination removed is the parent's copy of the codestream, which that column never counted.
+Re-measured at the library level on the `v6m.jpg` grid (paths, `backing="file"`, 8 MiB window),
+the parent process of a 4-band join peaks at **64 MiB** where the same join returned as `bytes`
+peaked at 103 MiB.
+
 ## Milestones
 | Milestone | Content | Gate |
 |---|---|---|
@@ -321,6 +350,7 @@ ADR 005.
 | E | process preservation for progressive/arithmetic sources (scan script), packaging (vendored libjpeg-turbo), 200 MP+ benchmark | no regression in exactness; one 200 MP panorama assembled with a bounded peak, faster than chained `jpegtran -drop` |
 | **F — done** | band-parallel assembly: `split_bands()` on whole iMCU rows, one band per process (`ProcessPoolExecutor`), `restart_interval` through the shim, `splice.py` byte surgery (patch the `SOF0` height, keep one header, one `RSTn` per seam, one global marker counter), `assemble_parallel()`, `--jobs {1,2,4}` | met: 0 differing coefficients and an identical `djpeg` frame on every 2- and 4-band run; the joined stream is one conform baseline scan (one `SOF0` at full height, `DRI`, `total_MCUs // interval - 1` cycling markers) that `jpegtran -copy none` re-encodes to the single-pass bytes and GDAL opens; v6m 3.01 s → 1.16 s at 4 bands, gopromax1 peak 83 → 45 MiB; byte equality with the single pass is **not** the contract, because a restart re-bases the DC predictor (ADR 005) |
 | **G — done** | input window: `Tile.data` accepts `bytes` or the `Path` of the tile file; `inputs.open_input()` maps a path for one read (headers, first tile's `APP` segments, canvas opener, paste, write template) and closes it at the end of that read; the size read with the headers is re-checked on every later open; `Report.input_tile_bytes`; the CLI hands paths to the library | met: the same tiles as bytes and as paths produce **identical output bytes** (single pass and `--jobs 2`); a mapping counter proves no two tiles are ever mapped at once (6 reads for two tiles, peak 1, all closed); the 32-tile `v6m.jpg` grid peaks at **129 MiB against 145 MiB** with the file backing (581 against 597 MiB through the library manager) for the same 16 948 551 bytes out (ADR 007) |
+| **H — done** | streamed output destination: `md_dest_mgr` in `jpeg/_shim.c` (own `jpeg_destination_mgr` over `write(2)`, one 16 KiB buffer, `EINTR` retried, `errno` reported through `JERR_FILE_WRITE`), `md_canvas_write_fd` / `md_canvas_emit` shared with the memory path, `Canvas.write_to(..., inject=…)`, `assemble_to()`, `assemble_parallel_to()`, `splice_to(fd, …)` walking the band payloads with one `RSTn` counter, the CLI staging `<output>.multidrop.part` before `Path.replace` | met: streamed and in-memory bytes **identical** (single pass, `--jobs 4`, with and without carried Exif/XMP); 32-tile `v6m.jpg` peak **132 → 101 MiB** through the CLI single pass, and at the library level **129 → 98 MiB** single pass and **103 → 64 MiB** for the parent at `jobs=4`, same md5 (`c0609f1ef73d8d71508580904cf003f5` memory path, `1be90132f8123dcf65f0c6fd653ad200` join); a sub-buffer codestream (a 64x64 crop) closes out correctly, so the `EOI` belongs to `jpeg_finish_compress`; a refusal leaves neither the output nor the staging name (ADR 008) |
 
 ## Open questions, do not silently decide
 * Keep the entropy process of a progressive/arithmetic source, or always emit baseline

@@ -22,6 +22,7 @@ segments are carried separately, from the first tile: see `jpeg/metadata.py`.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -297,6 +298,83 @@ def assemble(
 ) -> tuple[bytes, Report]:
     """Return the assembled codestream and a report of what was placed.
 
+    The codestream is kept in memory.  :func:`assemble_to` writes the same bytes
+    onto a file as the encoder produces them, which is what bounds the peak when
+    the output is large.
+    """
+    out, report = _assemble(
+        tiles,
+        canvas=canvas,
+        background=background,
+        optimize_coding=optimize_coding,
+        max_mem=max_mem,
+        backing=backing,
+        memory_window=memory_window,
+        restart_interval=restart_interval,
+        clip_overhang=clip_overhang,
+        metadata=metadata,
+    )
+    assert out is not None
+    return out, report
+
+
+def assemble_to(
+    output: Path,
+    tiles: Iterable[Tile],
+    *,
+    canvas: tuple[int, int] | None = None,
+    background: str = "zero",
+    optimize_coding: bool = False,
+    max_mem: int | None = DEFAULT_MAX_MEM,
+    backing: str = DEFAULT_BACKING,
+    memory_window: int | None = None,
+    restart_interval: int = 0,
+    clip_overhang: bool = False,
+    metadata: str = meta.DEFAULT_POLICY,
+) -> Report:
+    """Assemble onto ``output``, returning the report without the codestream.
+
+    The bytes reach the file as the encoder produces them, so the write does not
+    add the output size to the peak.  The file is opened truncated, and a run that
+    is refused part way leaves a partial file behind: a caller that wants an
+    all-or-nothing output writes to a sibling name and renames.
+    """
+    fd = os.open(os.fspath(output), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        _, report = _assemble(
+            tiles,
+            canvas=canvas,
+            background=background,
+            optimize_coding=optimize_coding,
+            max_mem=max_mem,
+            backing=backing,
+            memory_window=memory_window,
+            restart_interval=restart_interval,
+            clip_overhang=clip_overhang,
+            metadata=metadata,
+            out_fd=fd,
+        )
+    finally:
+        os.close(fd)
+    return report
+
+
+def _assemble(
+    tiles: Iterable[Tile],
+    *,
+    canvas: tuple[int, int] | None = None,
+    background: str = "zero",
+    optimize_coding: bool = False,
+    max_mem: int | None = DEFAULT_MAX_MEM,
+    backing: str = DEFAULT_BACKING,
+    memory_window: int | None = None,
+    restart_interval: int = 0,
+    clip_overhang: bool = False,
+    metadata: str = meta.DEFAULT_POLICY,
+    out_fd: int | None = None,
+) -> tuple[bytes | None, Report]:
+    """Return the assembled codestream and a report of what was placed.
+
     Tiles are painted in list order: a later tile wins where two overlap.
     A tile whose origin is not on the iMCU grid is refused, never moved.
     Nothing is written when a rule is refused.
@@ -318,6 +396,12 @@ def assemble(
     on disk add one tile to the peak instead of N tiles of resident memory.  A tile
     file whose size changed since its headers were read is refused before anything
     is written.
+
+    ``out_fd`` is an already open descriptor to write to.  The codestream is then
+    emitted onto it as the encoder produces it and the returned codestream is
+    ``None``: the peak of the write is one output buffer, not the file.  The carried
+    segments are injected after ``SOI`` on the way out, so both paths write the same
+    bytes.  ``report.output_bytes`` is the count either way.
     """
     if not 0 <= restart_interval <= MAX_RESTART_INTERVAL:
         raise PlacementError(
@@ -450,21 +534,33 @@ def assemble(
         # Read the memory counters before encoding: the compressor's teardown
         # releases the shared manager's arrays and zeroes its counters.
         stats = surface.mem_stats()
+        written = 0
         with (
             opened(first_source, first.name, expected_bytes=first.source_bytes) as data,
             CoefficientSource(
                 data, first.name, max_mem=max_mem, backing=backing, window_bytes=memory_window
             ) as template,
         ):
-            out = surface.write(
-                template,
-                optimize_coding=optimize_coding,
-                restart_interval=restart_interval,
-            )
-        # Metadata goes on last, in front of the tables libjpeg wrote: it is not
-        # part of the coefficient copy, and keeping it out of the encode keeps the
-        # band heads of `--jobs` comparable (see `splice._heads_agree`).
-        out = meta.insert(out, carried)
+            if out_fd is None:
+                out = surface.write(
+                    template,
+                    optimize_coding=optimize_coding,
+                    restart_interval=restart_interval,
+                )
+            else:
+                out = None
+                written = surface.write_to(
+                    out_fd,
+                    template,
+                    optimize_coding=optimize_coding,
+                    restart_interval=restart_interval,
+                    inject=meta.encode(carried),
+                )
+        if out is not None:
+            # Metadata goes on last, in front of the tables libjpeg wrote: it is not
+            # part of the coefficient copy, and keeping it out of the encode keeps the
+            # band heads of `--jobs` comparable (see `splice._heads_agree`).
+            out = meta.insert(out, carried)
     finally:
         surface.close()
 
@@ -474,7 +570,7 @@ def assemble(
     sizes = [inputs.size_of(tile.data) for tile in tile_list]
     report.source_bytes = sum(sizes)
     report.input_tile_bytes = max(sizes)
-    report.output_bytes = len(out)
+    report.output_bytes = len(out) if out is not None else written
     return out, report
 
 

@@ -17,10 +17,6 @@ canvas decodes to exactly what the source decoded to.
 
 * **Exact**: 0 coefficients differing from the source, and a decoded frame identical to its
   digest to digest.
-* **Bounded memory**: the canvas plus one tile of coefficients, plus one tile of input — a tile
-  handed over as a `Path` is mapped for one read at a time and released again, so N tiles on disk
-  never become N resident copies.  A file backing plus a resident window brings the canvas term
-  down too.
 * **Conformant output**: one ordinary baseline sequential codestream — one `SOF0`, one scan —
   decodable by `djpeg`, `jpegtran` and GDAL with no container involved.
 * **Metadata kept**: the Exif and XMP blocks of the first tile are carried onto the output.
@@ -46,9 +42,10 @@ Assembling those same tiles with `--optimize` gives 3523892 bytes, 1.8 % below t
 restart markers: on `v6m.jpg` the assembly drops from 3.01 s to **1.16 s** at 4 bands, still
 with 0 coefficients differing.  Full single-pass versus 2- and 4-band figures are in AGENTS.md.
 Tiles given as file paths rather than as bytes stay on disk: each tile is mapped for one read and
-released at the end of it, whatever number of reads the copy takes (ADR 007).  Measured in a clean
-process that keeps its own output on the 32-tile `v6m.jpg` grid (483 MiB of canvas coefficients,
-the same 16 948 551 bytes out either way), the peak is
+released at the end of it, whatever number of reads the copy takes.
+
+Measured in a clean process that keeps its own output on the 32-tile `v6m.jpg` grid (483 MiB
+of canvas coefficients, the same 16 948 551 bytes out either way), the peak is
 
 | tiles given as | `--backing file --window 8` | `--backing library` |
 |---|---|---|
@@ -141,7 +138,7 @@ mapped and released coefficient bytes, peak RSS.
 `--jobs 2` or `--jobs 4` assembles that many horizontal bands in their own processes and joins
 their entropy payloads into one scan whose joins carry `RSTn` markers.  Coefficients and
 decoded frame stay identical; the entropy bytes near a seam do not, because a restart re-bases
-the DC predictor (ADR 005).  `--jobs` refuses `--optimize`, which would build one Huffman
+the DC predictor.  `--jobs` refuses `--optimize`, which would build one Huffman
 table set per band.  `--jobs 1`, the default, is the untouched single pass, byte-identical.
 
 `--metadata POLICY` decides what the output says about itself.  The coefficient path writes
@@ -165,4 +162,23 @@ Tiles are read from disk one at a time, never all at once.  The CLI hands the li
 of **each** read — headers, the first tile's segments, the canvas opener, the paste, the write
 template.  What the run costs of input is therefore the largest tile, not the sum of them
 (`input … MiB in N tile(s), largest … MiB` in the report).  A tile file whose size changed
-since its headers were read is refused before anything is written (ADR 007).
+since its headers were read is refused before anything is written.
+
+The codestream leaves the same way, in one direction only: the encoder's destination is a
+descriptor and one 16 KiB buffer, so its bytes reach the file as the encoder makes them and the
+output never becomes a second resident copy.  The CLI writes `<output>.multidrop.part` and moves
+that name onto the requested one only when the codestream is whole, so a refusal — or a write
+error, which reports the `errno`, a full disk says so — leaves no half file where an image was
+expected.  Measured in a clean process on that same 32-tile `v6m.jpg` grid, tiles as paths,
+`backing="file"` and an 8 MiB window, the same 16 948 551 bytes out either way:
+
+| where the codestream goes | single pass | `jobs=4`, parent process |
+|---|---|---|
+| returned as `bytes` (the library API) | 129 MiB | 103 MiB |
+| written to a descriptor | **98 MiB** | **64 MiB** |
+
+The single-pass difference is the output term twice removed: the library's own memory destination
+held the whole scan, and the old path copied it once more before returning it — 31 MiB for a
+16 948 551-byte codestream.  End to end through the CLI on the same grid,
+`--backing file --window 8`, the same change took the run from 132 MiB to 101 MiB at the same
+1.6 s.

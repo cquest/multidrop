@@ -12,10 +12,15 @@ band, whole iMCU rows at every boundary, identical quantization and Huffman
 tables.  What this module checks instead of trusting: the band heads agree
 everywhere but in the ``SOF0`` height, there is exactly one scan, and the joined
 scan carries as many markers as its MCU count requires.
+
+Two output shapes: :func:`splice` returns the joined codestream, :func:`splice_to`
+writes it into an open descriptor as it goes, which keeps the joined copy out of
+memory.  Both run the same checks and write the same bytes.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -39,6 +44,9 @@ class BandParts:
     width: int
     scans: int
     restart_interval: int
+    #: Offset of `payload` inside the band codestream it was cut out of, so the
+    #: streaming join can walk the band it already has instead of the payload.
+    payload_at: int = 0
 
 
 def band_parts(data: bytes) -> BandParts:
@@ -84,6 +92,7 @@ def band_parts(data: bytes) -> BandParts:
         width=image.width,
         scans=image.scans,
         restart_interval=image.restart_interval,
+        payload_at=head_end,
     )
 
 
@@ -120,6 +129,66 @@ def splice(
     the result is checked against it, because a decoder that runs out of
     restart markers mid-scan reports a corrupt stream rather than wrong pixels.
     """
+    head, parts = _join_head(bands, canvas_height=canvas_height, restart_interval=restart_interval)
+
+    joined = bytearray(head)
+    for index, part in enumerate(parts):
+        if index:
+            joined += bytes([0xFF, headers.RST0])
+        joined += part.payload
+    joined += bytes([0xFF, headers.EOI])
+
+    _check_markers(_renumber_markers(joined, start=parts[0].sos_at), total_mcus, restart_interval)
+    return bytes(joined)
+
+
+def splice_to(
+    fd: int,
+    bands: Sequence[bytes],
+    *,
+    canvas_height: int,
+    restart_interval: int,
+    total_mcus: int,
+    inject: bytes = b"",
+) -> int:
+    """Join band codestreams into an open descriptor; return the byte count.
+
+    The bytes written are the bytes :func:`splice` returns, they only never
+    gather in one buffer: what is resident is one band payload at a time, not
+    the joined codestream beside the parts it was made of.
+
+    ``inject`` is carried bytes to place right after ``SOI`` — the APP and COM
+    segments of the first tile.  It is what ``meta.insert`` adds at the end of
+    the memory path, written here as the head goes out.
+    """
+    head, parts = _join_head(bands, canvas_height=canvas_height, restart_interval=restart_interval)
+    if inject:
+        head = head[:2] + inject + head[2:]
+
+    written = _write_all(fd, head)
+    counter = 0
+    for index, (band, part) in enumerate(zip(bands, parts, strict=True)):
+        if index:
+            written += _write_all(fd, bytes([0xFF, headers.RST0 + counter % 8]))
+            counter += 1
+        # Renumbering rewrites marker codes, never lengths: the payload goes out
+        # in full, so its size is known without counting the runs on the way.
+        counter += _write_renumbered(fd, band, part, counter)
+        written += len(part.payload)
+    written += _write_all(fd, bytes([0xFF, headers.EOI]))
+
+    _check_markers(counter, total_mcus, restart_interval)
+    return written
+
+
+def _join_head(
+    bands: Sequence[bytes], *, canvas_height: int, restart_interval: int
+) -> tuple[bytes, list[BandParts]]:
+    """Run every check a join must pass, and return the patched head with the parts.
+
+    Both joins start here so the two paths cannot drift: these checks and the
+    ``SOF0`` height patch are the whole contract of a legal join.
+    """
     if len(bands) < 2:
         raise SpliceError("splicing needs at least two bands")
     if restart_interval <= 0:
@@ -150,22 +219,59 @@ def splice(
     if base.dri_at is None:
         dri = bytes([0xFF, headers.DRI, 0x00, 0x04]) + restart_interval.to_bytes(2)
         head[base.sos_at : base.sos_at] = dri
+    return bytes(head), parts
 
-    joined = bytearray(head)
-    for index, part in enumerate(parts):
-        if index:
-            joined += bytes([0xFF, headers.RST0])
-        joined += part.payload
-    joined += bytes([0xFF, headers.EOI])
 
+def _check_markers(counter: int, total_mcus: int, restart_interval: int) -> None:
+    """Refuse a join whose marker count does not match the canvas it claims."""
     expected = total_mcus // restart_interval - 1
-    counter = _renumber_markers(joined, start=base.sos_at)
     if counter != expected:
         raise SpliceError(
             f"the joined scan carries {counter} restart markers, a canvas of "
             f"{total_mcus} MCUs at interval {restart_interval} needs {expected}"
         )
-    return bytes(joined)
+
+
+def _write_all(fd: int, data: bytes) -> int:
+    """Write every byte of ``data`` to ``fd``; return how many were written."""
+    view = memoryview(data)
+    written = 0
+    while view:
+        count = os.write(fd, view)
+        view = view[count:]
+        written += count
+    return written
+
+
+def _write_renumbered(fd: int, band: bytes, part: BandParts, start: int) -> int:
+    """Write one band payload with its ``RSTn`` markers renumbered from ``start``.
+
+    The walk is over the band codestream, because that is what the marker walker
+    reads - a payload on its own has no ``SOI`` to start from - and only the
+    markers inside the payload range are rewritten.  The payload goes out in runs
+    between markers, so renumbering costs a transient slice rather than a copy of
+    the whole band.  ``offset`` is the ``FF`` that opens the marker and the code
+    follows it: the run up to and including that ``FF`` goes out as it is, and the
+    two bytes of the marker are re-issued with the new number.
+    Returns how many markers were rewritten.
+    """
+    counter = start
+    low = part.payload_at
+    high = part.payload_at + len(part.payload)
+    position = low
+    for marker, offset, _payload in headers.iter_markers(band):
+        if offset < low:
+            continue
+        if offset >= high:
+            break
+        if not headers.RST0 <= marker <= headers.RST7:
+            continue
+        _write_all(fd, band[position : offset + 1])
+        _write_all(fd, bytes([headers.RST0 + counter % 8]))
+        counter += 1
+        position = offset + 2
+    _write_all(fd, band[position:high])
+    return counter - start
 
 
 def _renumber_markers(data: bytearray, *, start: int) -> int:

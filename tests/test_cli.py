@@ -197,6 +197,10 @@ def test_one_tile_round_trips_through_the_cli(tmp_path, capsys, fixtures):
     assert payload["tiles"] == 1
     assert payload["output_bytes"] == len(written)
     assert payload["overlaps"] == []
+    # The CLI writes through a descriptor, so the count it reports is the count
+    # that reached the file, and the equality above is what proves the streamed
+    # path and the in-memory path agree byte for byte.
+    assert payload["streamed"] is True
 
 
 @needs_tools
@@ -317,6 +321,9 @@ def test_an_off_grid_tile_exits_1_and_writes_nothing(tmp_path, capsys, fixtures)
     assert "not on the iMCU grid" in error
     assert "block on block" in error
     assert not out.exists()
+    # The codestream is staged under a sibling name and moved into place only when
+    # it is whole, so a refusal leaves no half file either.
+    assert not (tmp_path / "out.jpg.multidrop.part").exists()
 
 
 @needs_tools
